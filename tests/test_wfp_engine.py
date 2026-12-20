@@ -185,3 +185,48 @@ def test_audit_ipv6_transitions_parses_netsh_output(monkeypatch: pytest.MonkeyPa
         "6to4": "default",
         "isatap": "default",
     }
+
+
+def test_wfp_driver_guid_cidr_and_condition_marshaling() -> None:
+    u = uuid.UUID("c38d57d1-05a7-4c33-904f-7fbceee60e82")
+    g = wfp_engine._guid_from_uuid(u)
+    assert g.Data1 == 0xC38D57D1
+    assert g.Data2 == 0x05A7
+    assert g.Data3 == 0x4C33
+    assert bytes(g.Data4) == bytes.fromhex("904f7fbceee60e82")
+
+    addr, mask = wfp_engine.ipv4_cidr_to_addr_mask("192.168.1.5/24")
+    assert addr == 0xC0A80100
+    assert mask == 0xFFFFFF00
+
+    v6_bytes, prefix_len = wfp_engine.ipv6_cidr_to_addr_prefix("2000::/3")
+    assert len(v6_bytes) == 16
+    assert v6_bytes[0] == 0x20
+    assert prefix_len == 3
+
+    # Every filter produced by kill switch & IPv6 guard must marshal cleanly with valid layer GUIDs
+    full_plan = build_kill_switch_plan(
+        mode="tunnel",
+        lan_exclusion=True,
+        lan_mdns_allow=True,
+        custom_lan_cidrs=["10.99.0.0/16", "fd12::/64"],
+        vpn_luid=123456,
+        vpn_app_paths=[r"C:\Program Files\WireGuard\wireguard.exe"],
+    ) + build_ipv6_guard_plan(allow_tunneled_v6=True, vpn_luid=123456)
+
+    seen_value_types: set[int] = set()
+    for spec in full_plan:
+        assert spec.layer in wfp_engine.LAYER_GUIDS
+        descs = wfp_engine.build_wfp_condition_descriptors(spec)
+        assert len(descs) == len(spec.conditions)
+        for d in descs:
+            seen_value_types.add(int(d["value_type"]))
+
+    assert {
+        wfp_engine.FWP_V4_ADDR_MASK,
+        wfp_engine.FWP_V6_ADDR_MASK,
+        wfp_engine.FWP_UINT8,
+        wfp_engine.FWP_UINT16,
+        wfp_engine.FWP_UINT64,
+        wfp_engine.FWP_BYTE_BLOB_TYPE,
+    } <= seen_value_types

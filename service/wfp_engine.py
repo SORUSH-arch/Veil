@@ -53,6 +53,33 @@ LAYER_ALE_CONNECT_V6 = "FWPM_LAYER_ALE_AUTH_CONNECT_V6"
 LAYER_ALE_RECV_V4 = "FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4"
 LAYER_ALE_RECV_V6 = "FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6"
 
+LAYER_GUIDS: dict[str, uuid.UUID] = {
+    LAYER_ALE_CONNECT_V4: uuid.UUID("c38d57d1-05a7-4c33-904f-7fbceee60e82"),
+    LAYER_ALE_CONNECT_V6: uuid.UUID("4a72393b-319f-44bc-84c3-ba54dcb3b6b4"),
+    LAYER_ALE_RECV_V4: uuid.UUID("e1cd9fe7-f4b5-4273-96c0-592e487b8650"),
+    LAYER_ALE_RECV_V6: uuid.UUID("a3b42c97-9f04-4672-b87e-cee9c483257f"),
+}
+
+COND_IP_REMOTE_ADDRESS = uuid.UUID("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
+COND_IP_PROTOCOL = uuid.UUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
+COND_IP_LOCAL_PORT = uuid.UUID("0c1ba1af-5765-453f-af22-a8f791ac775b")
+COND_IP_REMOTE_PORT = uuid.UUID("c35a604d-d22b-4e1a-91b4-68f674ee674b")
+COND_ICMP_TYPE = uuid.UUID("0c1ba1af-5765-453f-af22-a8f791ac775b")
+COND_IP_LOCAL_INTERFACE = uuid.UUID("4cd62a49-59c3-4969-b7f3-bda5d32890a4")
+COND_ALE_APP_ID = uuid.UUID("d78e1e87-8644-4ea5-9437-d809ecefc971")
+
+FWP_ACTION_BLOCK = 0x00001001
+FWP_ACTION_PERMIT = 0x00001002
+FWP_MATCH_EQUAL = 0
+FWP_UINT8 = 1
+FWP_UINT16 = 2
+FWP_UINT64 = 4
+FWP_BYTE_BLOB_TYPE = 13
+FWP_V4_ADDR_MASK = 16
+FWP_V6_ADDR_MASK = 17
+FWP_E_ALREADY_EXISTS = 0x80320009
+IPPROTO_NUMBERS: dict[str, int] = {"ICMP": 1, "TCP": 6, "UDP": 17, "ICMPV6": 58}
+
 
 @dataclass(frozen=True)
 class WFPFilterSpec:
@@ -365,8 +392,178 @@ class _FWPM_SESSION0(ctypes.Structure):
     ]
 
 
+def _guid_from_uuid(u: uuid.UUID) -> _GUID:
+    """Convert a Python UUID into a Win32 mixed-endian GUID ctypes structure."""
+    return _GUID.from_buffer_copy(u.bytes_le)
+
+
+def ipv4_cidr_to_addr_mask(cidr: str) -> tuple[int, int]:
+    """Convert an IPv4 CIDR string into host-order (addr, mask) uint32 tuple for WFP."""
+    net = ipaddress.IPv4Network(cidr.strip(), strict=False)
+    return int(net.network_address), int(net.netmask)
+
+
+def ipv6_cidr_to_addr_prefix(cidr: str) -> tuple[bytes, int]:
+    """Convert an IPv6 CIDR string into (16-byte address, prefix_length) for WFP."""
+    net = ipaddress.IPv6Network(cidr.strip(), strict=False)
+    return net.network_address.packed, int(net.prefixlen)
+
+
+def build_wfp_condition_descriptors(spec: WFPFilterSpec) -> list[dict[str, Any]]:
+    """Marshal a WFPFilterSpec into typed Win32 WFP condition descriptors."""
+    out: list[dict[str, Any]] = []
+    for cond_key, cond_val in spec.conditions:
+        if cond_key == "remote_cidr":
+            net = ipaddress.ip_network(cond_val, strict=False)
+            if isinstance(net, ipaddress.IPv4Network):
+                addr, mask = ipv4_cidr_to_addr_mask(cond_val)
+                out.append(
+                    {
+                        "field_guid": COND_IP_REMOTE_ADDRESS,
+                        "value_type": FWP_V4_ADDR_MASK,
+                        "addr": addr,
+                        "mask": mask,
+                    }
+                )
+            else:
+                addr_bytes, prefix_len = ipv6_cidr_to_addr_prefix(cond_val)
+                out.append(
+                    {
+                        "field_guid": COND_IP_REMOTE_ADDRESS,
+                        "value_type": FWP_V6_ADDR_MASK,
+                        "addr_bytes": addr_bytes,
+                        "prefix_len": prefix_len,
+                    }
+                )
+        elif cond_key == "protocol":
+            proto_num = IPPROTO_NUMBERS.get(cond_val.upper())
+            if proto_num is None:
+                raise ValueError(f"Unsupported WFP protocol: {cond_val!r}")
+            out.append(
+                {
+                    "field_guid": COND_IP_PROTOCOL,
+                    "value_type": FWP_UINT8,
+                    "uint8": proto_num,
+                }
+            )
+        elif cond_key == "local_port":
+            out.append(
+                {
+                    "field_guid": COND_IP_LOCAL_PORT,
+                    "value_type": FWP_UINT16,
+                    "uint16": int(cond_val),
+                }
+            )
+        elif cond_key == "remote_port":
+            out.append(
+                {
+                    "field_guid": COND_IP_REMOTE_PORT,
+                    "value_type": FWP_UINT16,
+                    "uint16": int(cond_val),
+                }
+            )
+        elif cond_key == "icmp_type":
+            out.append(
+                {
+                    "field_guid": COND_ICMP_TYPE,
+                    "value_type": FWP_UINT16,
+                    "uint16": int(cond_val),
+                }
+            )
+        elif cond_key == "local_interface_luid":
+            out.append(
+                {
+                    "field_guid": COND_IP_LOCAL_INTERFACE,
+                    "value_type": FWP_UINT64,
+                    "uint64": int(cond_val),
+                }
+            )
+        elif cond_key == "ale_app_id":
+            out.append(
+                {
+                    "field_guid": COND_ALE_APP_ID,
+                    "value_type": FWP_BYTE_BLOB_TYPE,
+                    "app_path": cond_val,
+                }
+            )
+        else:
+            raise ValueError(f"Unsupported WFP condition key: {cond_key!r}")
+    return out
+
+
+class _FWP_BYTE_BLOB(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+class _FWP_V4_ADDR_AND_MASK(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint32), ("mask", ctypes.c_uint32)]
+
+
+class _FWP_V6_ADDR_AND_MASK(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_ubyte * 16), ("prefixLength", ctypes.c_uint8)]
+
+
+class _FWP_VALUE_UNION(ctypes.Union):
+    _fields_ = [
+        ("uint8", ctypes.c_uint8),
+        ("uint16", ctypes.c_uint16),
+        ("uint32", ctypes.c_uint32),
+        ("uint64", ctypes.POINTER(ctypes.c_uint64)),
+        ("byteBlob", ctypes.POINTER(_FWP_BYTE_BLOB)),
+        ("v4AddrMask", ctypes.POINTER(_FWP_V4_ADDR_AND_MASK)),
+        ("v6AddrMask", ctypes.POINTER(_FWP_V6_ADDR_AND_MASK)),
+    ]
+
+
+class _FWP_VALUE0(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("value", _FWP_VALUE_UNION)]
+
+
+class _FWPM_SUBLAYER0(ctypes.Structure):
+    _fields_ = [
+        ("subLayerKey", _GUID),
+        ("displayData", _FWPM_DISPLAY_DATA0),
+        ("flags", ctypes.c_uint32),
+        ("providerKey", ctypes.POINTER(_GUID)),
+        ("providerData", _FWP_BYTE_BLOB),
+        ("weight", ctypes.c_uint16),
+    ]
+
+
+class _FWPM_ACTION0(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_uint32), ("filterType", _GUID)]
+
+
+class _FWPM_FILTER_CONDITION0(ctypes.Structure):
+    _fields_ = [
+        ("fieldKey", _GUID),
+        ("matchType", ctypes.c_uint32),
+        ("conditionValue", _FWP_VALUE0),
+    ]
+
+
+class _FWPM_FILTER0(ctypes.Structure):
+    _fields_ = [
+        ("filterKey", _GUID),
+        ("displayData", _FWPM_DISPLAY_DATA0),
+        ("flags", ctypes.c_uint32),
+        ("providerKey", ctypes.POINTER(_GUID)),
+        ("providerData", _FWP_BYTE_BLOB),
+        ("layerKey", _GUID),
+        ("subLayerKey", _GUID),
+        ("weight", _FWP_VALUE0),
+        ("numFilterConditions", ctypes.c_uint32),
+        ("filterCondition", ctypes.POINTER(_FWPM_FILTER_CONDITION0)),
+        ("action", _FWPM_ACTION0),
+        ("rawContext", ctypes.c_uint64),
+        ("reserved", ctypes.POINTER(_GUID)),
+        ("filterId", ctypes.c_uint64),
+        ("effectiveWeight", _FWP_VALUE0),
+    ]
+
+
 class Win32WFPDriver:
-    """Thin fwpuclnt.dll driver enforcing FWPM_SESSION_FLAG_DYNAMIC for crash-safe WFP sessions."""
+    """Real fwpuclnt.dll driver enforcing FWPM_SESSION_FLAG_DYNAMIC for crash-safe WFP sessions."""
 
     def __init__(self) -> None:
         self._fwpuclnt = ctypes.WinDLL("fwpuclnt", use_last_error=True)
@@ -404,15 +601,127 @@ class Win32WFPDriver:
         self._fwpuclnt.FwpmTransactionAbort0(ctypes.c_void_p(handle))
 
     def install_sublayer(self, handle: int, sublayer_guid: uuid.UUID, name: str) -> None:
-        del handle, sublayer_guid, name
+        sublayer = _FWPM_SUBLAYER0()
+        sublayer.subLayerKey = _guid_from_uuid(sublayer_guid)
+        sublayer.displayData = _FWPM_DISPLAY_DATA0(name, "Veil Dynamic WFP Sublayer")
+        sublayer.flags = 0
+        sublayer.weight = 0xFFFF
+        rc = int(
+            self._fwpuclnt.FwpmSubLayerAdd0(ctypes.c_void_p(handle), ctypes.byref(sublayer), None)
+        )
+        if rc not in (0, FWP_E_ALREADY_EXISTS):
+            raise OSError(rc, f"FwpmSubLayerAdd0 failed (rc=0x{rc:08x})")
 
     def add_filter(self, handle: int, sublayer_guid: uuid.UUID, spec: WFPFilterSpec) -> int:
-        del handle, sublayer_guid, spec
-        return 0
+        layer_uuid = LAYER_GUIDS.get(spec.layer)
+        if layer_uuid is None:
+            raise ValueError(f"Unknown WFP layer: {spec.layer!r}")
+
+        descriptors = build_wfp_condition_descriptors(spec)
+        keepalive: list[Any] = []
+        app_id_blobs: list[ctypes.c_void_p] = []
+
+        try:
+            cond_array = (_FWPM_FILTER_CONDITION0 * len(descriptors))()
+            for idx, desc in enumerate(descriptors):
+                cond = cond_array[idx]
+                cond.fieldKey = _guid_from_uuid(desc["field_guid"])
+                cond.matchType = FWP_MATCH_EQUAL
+                vtype = int(desc["value_type"])
+                cond.conditionValue.type = vtype
+                if vtype == FWP_V4_ADDR_MASK:
+                    v4 = _FWP_V4_ADDR_AND_MASK(int(desc["addr"]), int(desc["mask"]))
+                    keepalive.append(v4)
+                    cond.conditionValue.value.v4AddrMask = ctypes.pointer(v4)
+                elif vtype == FWP_V6_ADDR_MASK:
+                    v6_arr = (ctypes.c_ubyte * 16).from_buffer_copy(desc["addr_bytes"])
+                    v6 = _FWP_V6_ADDR_AND_MASK(v6_arr, int(desc["prefix_len"]))
+                    keepalive.append(v6)
+                    cond.conditionValue.value.v6AddrMask = ctypes.pointer(v6)
+                elif vtype == FWP_UINT8:
+                    cond.conditionValue.value.uint8 = int(desc["uint8"])
+                elif vtype == FWP_UINT16:
+                    cond.conditionValue.value.uint16 = int(desc["uint16"])
+                elif vtype == FWP_UINT64:
+                    u64 = ctypes.c_uint64(int(desc["uint64"]))
+                    keepalive.append(u64)
+                    cond.conditionValue.value.uint64 = ctypes.pointer(u64)
+                elif vtype == FWP_BYTE_BLOB_TYPE:
+                    blob_ptr = ctypes.c_void_p()
+                    rc_app = int(
+                        self._fwpuclnt.FwpmGetAppIdFromFileName0(
+                            ctypes.c_wchar_p(str(desc["app_path"])),
+                            ctypes.byref(blob_ptr),
+                        )
+                    )
+                    if rc_app != 0 or not blob_ptr.value:
+                        raise OSError(
+                            rc_app, f"FwpmGetAppIdFromFileName0 failed for {desc['app_path']!r}"
+                        )
+                    app_id_blobs.append(blob_ptr)
+                    cond.conditionValue.value.byteBlob = ctypes.cast(
+                        blob_ptr, ctypes.POINTER(_FWP_BYTE_BLOB)
+                    )
+
+            flt = _FWPM_FILTER0()
+            flt.displayData = _FWPM_DISPLAY_DATA0(spec.name, "Veil WFP Filter")
+            flt.layerKey = _guid_from_uuid(layer_uuid)
+            flt.subLayerKey = _guid_from_uuid(sublayer_guid)
+            flt.weight.type = FWP_UINT8
+            flt.weight.value.uint8 = max(0, min(15, int(spec.weight)))
+            flt.numFilterConditions = len(descriptors)
+            if descriptors:
+                flt.filterCondition = cond_array
+            flt.action.type = FWP_ACTION_PERMIT if spec.action == "PERMIT" else FWP_ACTION_BLOCK
+
+            filter_id = ctypes.c_uint64(0)
+            rc = int(
+                self._fwpuclnt.FwpmFilterAdd0(
+                    ctypes.c_void_p(handle), ctypes.byref(flt), None, ctypes.byref(filter_id)
+                )
+            )
+            if rc != 0:
+                raise OSError(rc, f"FwpmFilterAdd0 failed for {spec.name!r} (rc=0x{rc:08x})")
+            return int(filter_id.value)
+        finally:
+            for blob_ptr in app_id_blobs:
+                self._fwpuclnt.FwpmFreeMemory0(ctypes.byref(blob_ptr))
 
     def list_sublayer_names(self, handle: int) -> list[str]:
-        del handle
-        return []
+        enum_handle = ctypes.c_void_p()
+        rc = int(
+            self._fwpuclnt.FwpmSubLayerCreateEnumHandle0(
+                ctypes.c_void_p(handle), None, ctypes.byref(enum_handle)
+            )
+        )
+        if rc != 0 or not enum_handle.value:
+            return []
+
+        names: list[str] = []
+        try:
+            entries_ptr = ctypes.POINTER(ctypes.POINTER(_FWPM_SUBLAYER0))()
+            num_returned = ctypes.c_uint32(0)
+            rc_enum = int(
+                self._fwpuclnt.FwpmSubLayerEnum0(
+                    ctypes.c_void_p(handle),
+                    enum_handle,
+                    ctypes.c_uint32(256),
+                    ctypes.byref(entries_ptr),
+                    ctypes.byref(num_returned),
+                )
+            )
+            if rc_enum == 0 and entries_ptr:
+                try:
+                    for i in range(int(num_returned.value)):
+                        sub_ptr = entries_ptr[i]
+                        if sub_ptr and sub_ptr.contents.displayData.name:
+                            names.append(str(sub_ptr.contents.displayData.name))
+                finally:
+                    raw_ptr = ctypes.cast(entries_ptr, ctypes.c_void_p)
+                    self._fwpuclnt.FwpmFreeMemory0(ctypes.byref(raw_ptr))
+        finally:
+            self._fwpuclnt.FwpmSubLayerDestroyEnumHandle0(ctypes.c_void_p(handle), enum_handle)
+        return names
 
 
 class WFPEngine:
