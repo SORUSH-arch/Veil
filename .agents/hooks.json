@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "post_edit": [
+      {
+        "name": "ruff-lint-check",
+        "command": "powershell -NoProfile -Command \"& '.\\.venv\\Scripts\\python.exe' -m ruff check .\"",
+        "description": "Verify Ruff lint rules after source edits without mutating host state."
+      }
+    ],
+    "pre_commit": [
+      {
+        "name": "veil-quality-gate",
+        "command": "powershell -NoProfile -Command \"& '.\\.venv\\Scripts\\python.exe' -m ruff check . && & '.\\.venv\\Scripts\\python.exe' -m ruff format --check . && $env:QT_QPA_PLATFORM='offscreen'; & '.\\.venv\\Scripts\\python.exe' -m pytest -q\"",
+        "description": "Run full non-mutating lint, format, and pytest verification gate."
+      }
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+[project]
+name = "veil"
+version = "2.0.0"
+description = "Veil — Windows System Privacy Shield"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "PySide6-Essentials>=6.8,<7",
+    "httpx>=0.28,<1",
+    "socksio>=1.0,<2",
+    "websockets>=14,<17",
+    "tzdata>=2025.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-qt>=4.4",
+    "ruff>=0.9",
+    "mypy>=1.14",
+    "respx>=0.22",
+    "pyinstaller>=6.12",
+    "pywin32-ctypes>=0.2.3",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+ignore_missing_imports = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
