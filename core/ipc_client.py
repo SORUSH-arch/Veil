@@ -31,6 +31,7 @@ class ServiceRPCError(RuntimeError):
 
 def _win32_pipe_exchange(pipe_name: str, payload: bytes, timeout_ms: int) -> bytes:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
     if not kernel32.WaitNamedPipeW(ctypes.c_wchar_p(pipe_name), ctypes.c_uint32(timeout_ms)):
         err = ctypes.get_last_error()
         raise ServiceUnavailableError(

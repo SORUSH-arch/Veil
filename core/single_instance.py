@@ -24,6 +24,7 @@ def get_current_user_sid() -> str:
     """Resolve the current user's Windows SID string (or sanitized username fallback)."""
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         h_token = ctypes.c_void_p()
         if not advapi32.OpenProcessToken(
@@ -78,6 +79,8 @@ class SingleInstanceMutex:
         self._kernel32 = (
             kernel32 if kernel32 is not None else ctypes.WinDLL("kernel32", use_last_error=True)
         )
+        if isinstance(self._kernel32, ctypes.CDLL):
+            self._kernel32.CreateMutexW.restype = ctypes.c_void_p
         self._handle: int | None = None
         self.acquired: bool = False
 

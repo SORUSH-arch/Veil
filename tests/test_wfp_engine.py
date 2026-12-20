@@ -230,3 +230,20 @@ def test_wfp_driver_guid_cidr_and_condition_marshaling() -> None:
         wfp_engine.FWP_UINT64,
         wfp_engine.FWP_BYTE_BLOB_TYPE,
     } <= seen_value_types
+
+
+def test_win32_wfp_driver_sets_uint32_restypes_and_handles_already_exists() -> None:
+    import ctypes
+
+    # Read-only DLL symbol inspection (zero WFP engine calls)
+    real_drv = wfp_engine.Win32WFPDriver()
+    for fn_name in wfp_engine.Win32WFPDriver._DWORD_FUNCS:
+        assert getattr(real_drv._fwpuclnt, fn_name).restype is ctypes.c_uint32
+
+    class _FakeFwpuclnt:
+        def FwpmSubLayerAdd0(self, _h: object, _sub: object, _sd: object) -> int:
+            return wfp_engine.FWP_E_ALREADY_EXISTS
+
+    drv = wfp_engine.Win32WFPDriver(fwpuclnt=_FakeFwpuclnt())
+    # Must tolerate unsigned FWP_E_ALREADY_EXISTS (0x80320009) without raising
+    drv.install_sublayer(1, wfp_engine.VEIL_WFP_SUBLAYER_GUID, "Veil Test Sublayer")

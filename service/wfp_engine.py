@@ -565,8 +565,27 @@ class _FWPM_FILTER0(ctypes.Structure):
 class Win32WFPDriver:
     """Real fwpuclnt.dll driver enforcing FWPM_SESSION_FLAG_DYNAMIC for crash-safe WFP sessions."""
 
-    def __init__(self) -> None:
-        self._fwpuclnt = ctypes.WinDLL("fwpuclnt", use_last_error=True)
+    _DWORD_FUNCS: tuple[str, ...] = (
+        "FwpmEngineOpen0",
+        "FwpmEngineClose0",
+        "FwpmTransactionBegin0",
+        "FwpmTransactionCommit0",
+        "FwpmTransactionAbort0",
+        "FwpmSubLayerAdd0",
+        "FwpmFilterAdd0",
+        "FwpmGetAppIdFromFileName0",
+        "FwpmSubLayerCreateEnumHandle0",
+        "FwpmSubLayerEnum0",
+        "FwpmSubLayerDestroyEnumHandle0",
+    )
+
+    def __init__(self, *, fwpuclnt: Any | None = None) -> None:
+        self._fwpuclnt = (
+            fwpuclnt if fwpuclnt is not None else ctypes.WinDLL("fwpuclnt", use_last_error=True)
+        )
+        if isinstance(self._fwpuclnt, ctypes.CDLL):
+            for fn_name in self._DWORD_FUNCS:
+                getattr(self._fwpuclnt, fn_name).restype = ctypes.c_uint32
 
     def open_session(self, *, flags: int = FWPM_SESSION_FLAG_DYNAMIC) -> int:
         session = _FWPM_SESSION0()

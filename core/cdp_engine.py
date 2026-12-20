@@ -380,7 +380,9 @@ class PipeCDPTransport:
                     os.close(fd)
         if self._proc_handle:
             with contextlib.suppress(OSError):
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(self._proc_handle)
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(
+                    ctypes.c_void_p(self._proc_handle)
+                )
             self._proc_handle = None
 
 

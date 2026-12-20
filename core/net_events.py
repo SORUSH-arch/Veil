@@ -155,6 +155,8 @@ class HybridNetworkMonitor:
 
     def _watch_proxy_registry(self) -> None:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         h_event = kernel32.CreateEventW(None, True, False, None)
         if not h_event:

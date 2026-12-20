@@ -80,6 +80,8 @@ class NamedPipeServer:
             }
 
     def _create_pipe_instance(self, kernel32: Any, sa: Any) -> int:
+        if isinstance(kernel32, ctypes.CDLL):
+            kernel32.CreateNamedPipeW.restype = ctypes.c_void_p
         open_mode = PIPE_ACCESS_DUPLEX
         if not self._first_instance_created:
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -191,6 +193,7 @@ class NamedPipeServer:
         """Signal the server loop to stop and wake a blocked ConnectNamedPipe."""
         self._stop_event.set()
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
         with contextlib.suppress(OSError):
             h = kernel32.CreateFileW(
                 ctypes.c_wchar_p(self.pipe_name),

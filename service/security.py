@@ -119,6 +119,7 @@ def _win32_pid_to_session(pid: int) -> int:
 
 def _win32_active_console_session() -> int:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WTSGetActiveConsoleSessionId.restype = ctypes.c_uint32
     return int(kernel32.WTSGetActiveConsoleSessionId())
 
 

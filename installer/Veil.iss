@@ -55,7 +55,7 @@ Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidde
 ; Register VeilService with strictly quoted binPath (prevents unquoted service path vulnerability)
 Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""\""{app}\{#MyAppServiceExe}\"""" start= auto DisplayName= ""Veil Privacy Service"""; Flags: runhidden waituntilterminated; StatusMsg: "Installing Veil Privacy Service..."
 Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""Veil v2 privileged privacy control service (WFP Kill Switch, Timezone, Hosts, Browser Policies)"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/15000/""""/0"; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/15000//0"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated; StatusMsg: "Starting Veil Privacy Service..."
 ; Launch unprivileged Tray UI post-install
 Filename: "{app}\{#MyAppTrayExe}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser

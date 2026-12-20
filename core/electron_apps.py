@@ -108,6 +108,8 @@ def _filetime_to_utc(ft: _FILETIME) -> datetime:
 def _win32_list_processes() -> list[dict[str, object]]:
     """Enumerate running processes with creation times, exe paths, and MSIX AUMIDs."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.OpenProcess.restype = ctypes.c_void_p
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
         return []
