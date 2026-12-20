@@ -1,4 +1,4 @@
-"""PrivilegedBackend protocol and LocalPrivilegedBackend implementation (IPC seam for M2)."""
+"""PrivilegedBackend protocol and LocalPrivilegedBackend implementation (full M1-M3 wiring)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from core.hosts_blocker import (
     is_hosts_blocker_enabled,
 )
 from core.paths import get_service_state_file
+from core.pause_manager import NetworkPauseManager
 from core.state_store import StateStore
 from core.sys_utils import flush_dns_cache, is_admin
 from core.win_firewall import (
@@ -29,11 +30,13 @@ from core.win_location import (
     is_location_blocked,
     restore_windows_location,
 )
+from core.win_smhnr import enable_smhnr_protection, is_smhnr_disabled, restore_smhnr
 from core.win_timezone import (
     apply_windows_tz,
     get_current_windows_tz,
     restore_original_tz,
 )
+from service.wfp_engine import WFPEngine, audit_ipv6_transitions
 
 
 class PrivilegedBackend(Protocol):
@@ -52,7 +55,11 @@ class PrivilegedBackend(Protocol):
     ) -> dict[str, Any]: ...
     def set_webrtc_udp_block(self, enabled: bool) -> dict[str, Any]: ...
     def set_ipv6_guard(
-        self, enabled: bool, *, allow_tunneled_v6: bool = True
+        self,
+        enabled: bool,
+        *,
+        allow_tunneled_v6: bool = True,
+        vpn_luid: int | None = None,
     ) -> dict[str, Any]: ...
     def set_kill_switch(
         self,
@@ -61,6 +68,9 @@ class PrivilegedBackend(Protocol):
         lan_exclusion: bool = True,
         vpn_luid: int | None = None,
         vpn_app_paths: list[str] | None = None,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        mode: str = "tunnel",
     ) -> dict[str, Any]: ...
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]: ...
     def resume_network_layers(self) -> dict[str, Any]: ...
@@ -69,16 +79,52 @@ class PrivilegedBackend(Protocol):
 
 
 class LocalPrivilegedBackend:
-    """In-process privileged backend used directly in M1 and hosted by VeilService in M2."""
+    """In-process privileged backend hosted by VeilService (or local elevated fallback)."""
 
-    def __init__(self, store: StateStore | None = None) -> None:
+    def __init__(
+        self,
+        store: StateStore | None = None,
+        *,
+        wfp_engine: WFPEngine | None = None,
+        enable_pause_timer: bool = True,
+    ) -> None:
         self.store = store if store is not None else StateStore(get_service_state_file())
+        self.wfp = wfp_engine if wfp_engine is not None else WFPEngine(store=self.store)
+        self._last_ks_kwargs: dict[str, Any] = {}
+        self._last_v6_kwargs: dict[str, Any] = {}
+        self.pause_manager = NetworkPauseManager(
+            self.store,
+            {
+                "kill_switch": (
+                    lambda: self.wfp.kill_switch_active,
+                    lambda: self.wfp.disable_kill_switch(),
+                    lambda: self.wfp.enable_kill_switch(**self._last_ks_kwargs),
+                ),
+                "ipv6_guard": (
+                    lambda: self.wfp.ipv6_guard_active,
+                    lambda: self.wfp.disable_ipv6_guard(),
+                    lambda: self.wfp.enable_ipv6_guard(**self._last_v6_kwargs),
+                ),
+                "hosts": (
+                    is_hosts_blocker_enabled,
+                    lambda: disable_hosts_blocker(store=self.store),
+                    lambda: enable_hosts_blocker(store=self.store),
+                ),
+                "webrtc_firewall": (
+                    is_webrtc_firewall_enabled,
+                    lambda: disable_webrtc_firewall(store=self.store),
+                    lambda: enable_webrtc_firewall(store=self.store),
+                ),
+            },
+            enable_timer=enable_pause_timer,
+        )
 
     def get_status(self) -> dict[str, Any]:
         try:
             active_tz = get_current_windows_tz()
         except Exception:
             active_tz = "Unknown"
+        pause_stat = self.pause_manager.status()
         return {
             "is_admin": is_admin(),
             "active_tz": active_tz,
@@ -87,7 +133,11 @@ class LocalPrivilegedBackend:
             "browser_policies": get_browser_policy_status(),
             "location_blocked": is_location_blocked(),
             "location_audit": audit_location_state(),
-            "pause_until_utc": self.store.get_pause_until(),
+            "smhnr_disabled": is_smhnr_disabled(),
+            "wfp": self.wfp.status(),
+            "ipv6_transitions": audit_ipv6_transitions(),
+            "pause": pause_stat,
+            "pause_until_utc": pause_stat["pause_until_utc"],
         }
 
     def sync_timezone(self, win_tz_id: str) -> dict[str, Any]:
@@ -129,7 +179,9 @@ class LocalPrivilegedBackend:
         return {"ok": True, "enabled": False, "message": msg}
 
     def set_smhnr(self, enabled: bool) -> dict[str, Any]:
-        raise NotImplementedError("SMHNR hardening is implemented in Milestone 3")
+        if enabled:
+            return enable_smhnr_protection(store=self.store)
+        return restore_smhnr(store=self.store)
 
     def set_location_guard(
         self,
@@ -155,9 +207,18 @@ class LocalPrivilegedBackend:
         enabled: bool,
         *,
         allow_tunneled_v6: bool = True,
+        vpn_luid: int | None = None,
     ) -> dict[str, Any]:
-        del enabled, allow_tunneled_v6
-        raise NotImplementedError("WFP IPv6 guard is implemented in Milestone 3")
+        if enabled:
+            self._last_v6_kwargs = {
+                "allow_tunneled_v6": allow_tunneled_v6,
+                "vpn_luid": vpn_luid,
+            }
+            return self.wfp.enable_ipv6_guard(
+                allow_tunneled_v6=allow_tunneled_v6,
+                vpn_luid=vpn_luid,
+            )
+        return self.wfp.disable_ipv6_guard()
 
     def set_kill_switch(
         self,
@@ -166,26 +227,54 @@ class LocalPrivilegedBackend:
         lan_exclusion: bool = True,
         vpn_luid: int | None = None,
         vpn_app_paths: list[str] | None = None,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        mode: str = "tunnel",
     ) -> dict[str, Any]:
-        del enabled, lan_exclusion, vpn_luid, vpn_app_paths
-        raise NotImplementedError("WFP Kill Switch is implemented in Milestone 3")
+        if enabled:
+            self._last_ks_kwargs = {
+                "mode": mode,
+                "lan_exclusion": lan_exclusion,
+                "lan_mdns_allow": lan_mdns_allow,
+                "custom_lan_cidrs": list(custom_lan_cidrs or ()),
+                "vpn_luid": vpn_luid,
+                "vpn_app_paths": list(vpn_app_paths or ()),
+            }
+            return self.wfp.enable_kill_switch(**self._last_ks_kwargs)
+        return self.wfp.disable_kill_switch()
 
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
-        del duration_sec
-        raise NotImplementedError("Network-layer pause is implemented in Milestone 3")
+        return self.pause_manager.pause(duration_sec=duration_sec)
 
     def resume_network_layers(self) -> dict[str, Any]:
-        raise NotImplementedError("Network-layer pause is implemented in Milestone 3")
+        return self.pause_manager.resume()
 
     def flush_dns(self) -> dict[str, Any]:
-        ok = flush_dns_cache()
-        return {"ok": ok}
+        return {"ok": flush_dns_cache()}
 
     def restore_all_defaults(self) -> dict[str, Any]:
         notes: list[str] = []
         errors: list[str] = []
         self.store.begin_transaction("restore_all_defaults")
         try:
+            self.pause_manager.stop()
+            self.store.set_pause_until(None)
+            self.store.clear_after_restore("pause")
+
+            if self.wfp.kill_switch_active or self.store.get_subsystem("kill_switch"):
+                try:
+                    self.wfp.disable_kill_switch()
+                    notes.append("Kill Switch cleared")
+                except Exception as exc:
+                    errors.append(f"KillSwitch: {exc}")
+
+            if self.wfp.ipv6_guard_active or self.store.get_subsystem("ipv6_guard"):
+                try:
+                    self.wfp.disable_ipv6_guard()
+                    notes.append("IPv6 guard cleared")
+                except Exception as exc:
+                    errors.append(f"IPv6: {exc}")
+
             try:
                 restored_tz = restore_original_tz(store=self.store)
                 if restored_tz:
@@ -199,6 +288,13 @@ class LocalPrivilegedBackend:
                     notes.append("Firewall cleared")
             except Exception as exc:
                 errors.append(f"FW: {exc}")
+
+            try:
+                if self.store.get_subsystem("smhnr"):
+                    restore_smhnr(store=self.store)
+                    notes.append("SMHNR restored")
+            except Exception as exc:
+                errors.append(f"SMHNR: {exc}")
 
             try:
                 if self.store.get_subsystem("browser_policies"):
