@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.backend import LocalPrivilegedBackend, PrivilegedBackend
+from core.backend import PrivilegedBackend
 from core.cdp_engine import (
     CDPEngine,
     country_to_locale,
@@ -33,7 +33,10 @@ from core.cdp_engine import (
 from core.config_store import ConfigStore, UserConfig
 from core.executor import TaskExecutor
 from core.ip_detector import ExitInfo, ExitIPDetector
+from core.ipc_client import create_backend
+from core.net_events import HybridNetworkMonitor, get_active_default_adapter_key
 from core.paths import get_user_config_file, resource_path
+from core.single_instance import SingleInstanceMutex
 from core.sys_utils import is_admin
 from core.user_startup import (
     disable_user_startup,
@@ -67,7 +70,8 @@ class LookupWorker(QThread):
 
     def run(self) -> None:
         try:
-            info = self.detector.detect(proxy=self.proxy, force=self.force)
+            adapter_key = get_active_default_adapter_key()
+            info = self.detector.detect(proxy=self.proxy, adapter_key=adapter_key, force=self.force)
             win_tz = iana_to_windows_tz(info.iana_tz, info.country_code)
             self.succeeded.emit(info, win_tz)
         except Exception as exc:
@@ -111,9 +115,11 @@ class VeilApp(QWidget):
             self.setWindowIcon(self.app_icon)
         self.setMinimumWidth(495)
 
-        self.backend: PrivilegedBackend = (
-            backend if backend is not None else LocalPrivilegedBackend()
-        )
+        if backend is not None:
+            self.backend: PrivilegedBackend = backend
+            self.backend_mode = "injected"
+        else:
+            self.backend, self.backend_mode = create_backend(prefer_service=True)
         self.config_store = (
             config_store if config_store is not None else ConfigStore(get_user_config_file())
         )
@@ -139,8 +145,15 @@ class VeilApp(QWidget):
         self._apply_config_to_ui()
         self._sync_ui_from_system_state_async()
 
+        self.net_monitor = HybridNetworkMonitor(
+            lambda _reason: QTimer.singleShot(0, lambda: self.refresh_exit(force=True)),
+            proxy_mode=self.config.use_lookup_proxy,
+            enable_os_hooks=True,
+        )
+        self.net_monitor.start()
+
         self.poll_timer = QTimer(self)
-        self.poll_timer.setInterval(90_000)
+        self.poll_timer.setInterval(120_000)
         self.poll_timer.timeout.connect(lambda: self.refresh_exit(force=False))
         self.poll_timer.start()
 
@@ -333,6 +346,8 @@ class VeilApp(QWidget):
         self.config.auto_sync_tz = self.tz_chk.isChecked()
         self.config.use_lookup_proxy = self.use_lookup_proxy_chk.isChecked()
         self.config.proxy_url = self.proxy_input.text().strip()
+        if hasattr(self, "net_monitor"):
+            self.net_monitor.set_proxy_mode(self.config.use_lookup_proxy)
         try:
             self.config_store.save(self.config)
         except OSError as exc:
@@ -389,6 +404,7 @@ class VeilApp(QWidget):
     def shutdown_and_quit(self) -> None:
         self._shutting_down = True
         self.poll_timer.stop()
+        self.net_monitor.stop()
         if self.worker and self.worker.isRunning():
             self.worker.wait(2000)
         if self.cdp_worker and self.cdp_worker.isRunning():
@@ -437,6 +453,7 @@ class VeilApp(QWidget):
             self._update_details(msg)
 
         if ip_changed:
+            self._run_bg_op(self.backend.flush_dns, lambda _r, _e: None)
             self.sync_cdp_tabs(silent_if_none=True)
 
     def _on_lookup_err(self, err: str) -> None:
@@ -634,6 +651,10 @@ class VeilApp(QWidget):
 
 
 def main() -> None:
+    mutex = SingleInstanceMutex()
+    if not mutex.acquire():
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
@@ -656,7 +677,9 @@ def main() -> None:
         "QPushButton:hover { background-color: #374151; }"
     )
     win = VeilApp(app_icon=app_icon)
+    app.aboutToQuit.connect(win.net_monitor.stop)
     app.aboutToQuit.connect(win.cdp_engine.close)
+    app.aboutToQuit.connect(mutex.release)
     if "--minimized" not in sys.argv[1:]:
         win.show()
     sys.exit(app.exec())
