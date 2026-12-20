@@ -1,51 +1,27 @@
+"""Legacy v1 /RL HIGHEST scheduled task detector and cleaner (replaced by user_startup)."""
+
 from __future__ import annotations
-from pathlib import Path
-import subprocess
-import sys
-from core.win_timezone import is_admin
 
-TASK_NAME = "Veil"
+from core.sys_utils import is_admin, run_system_cmd
+
+LEGACY_TASK_NAME = "Veil"
 
 
-def _run_schtasks(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["schtasks", *args],
-        capture_output=True,
-        text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-
-
-def is_startup_enabled() -> bool:
-    res = _run_schtasks("/Query", "/TN", TASK_NAME)
+def is_legacy_startup_task_present() -> bool:
+    """Return True if the deprecated Veil v1 Task Scheduler logon task still exists."""
+    res = run_system_cmd("schtasks.exe", ["/Query", "/TN", LEGACY_TASK_NAME], timeout=10.0)
     return res.returncode == 0
 
 
-def enable_startup() -> str:
+def remove_legacy_startup_task() -> str:
+    """Remove the deprecated Veil v1 /RL HIGHEST scheduled task safely."""
     if not is_admin():
-        raise PermissionError("Administrator privileges required to register elevated startup task.")
-
-    if getattr(sys, "frozen", False):
-        cmd = f'"{sys.executable}"'
-    else:
-        script = Path(sys.argv[0]).resolve()
-        cmd = f'"{sys.executable}" "{script}"'
-
-    res = _run_schtasks(
-        "/Create",
-        "/TN", TASK_NAME,
-        "/TR", cmd,
-        "/SC", "ONLOGON",
-        "/RL", "HIGHEST",
-        "/F",
-    )
-    if res.returncode != 0:
-        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "Failed to create startup task.")
-    return f"Startup task registered ({cmd})."
-
-
-def disable_startup() -> str:
-    if not is_admin():
-        raise PermissionError("Administrator privileges required to remove startup task.")
-    _run_schtasks("/Delete", "/TN", TASK_NAME, "/F")
-    return "Startup task removed."
+        raise PermissionError("Administrator privileges required to remove legacy startup task.")
+    res = run_system_cmd("schtasks.exe", ["/Delete", "/TN", LEGACY_TASK_NAME, "/F"], timeout=10.0)
+    if res.returncode != 0 and is_legacy_startup_task_present():
+        raise RuntimeError(
+            res.stderr.strip()
+            or res.stdout.strip()
+            or f"Failed to delete legacy startup task (code={res.returncode})"
+        )
+    return "Legacy elevated startup task removed."

@@ -35,6 +35,7 @@ class FakeRegistry:
 
     def __init__(self) -> None:
         self._keys: dict[tuple[int, str], dict[str, tuple[Any, int]]] = {}
+        self._display_names: dict[tuple[int, str], str] = {}
         self.observed_access: list[tuple[int, str, int]] = []
         self.fail_on_write: Exception | None = None
         self.permission_error_keys: set[tuple[int, str]] = set()
@@ -44,7 +45,9 @@ class FakeRegistry:
         cur = ""
         for part in parts:
             cur = f"{cur}\\{part}" if cur else part
-            self._keys.setdefault((hive, _norm_key(cur)), {})
+            norm = _norm_key(cur)
+            self._keys.setdefault((hive, norm), {})
+            self._display_names.setdefault((hive, norm), part)
 
     def seed_value(
         self,
@@ -131,15 +134,15 @@ class FakeRegistry:
 
     def _child_keys(self, hive: int, path: str) -> list[str]:
         prefix = f"{path}\\" if path else ""
-        children: set[str] = set()
+        children: list[str] = []
         for h, k in self._keys:
             if h != hive:
                 continue
             if prefix and k.startswith(prefix):
                 rest = k[len(prefix) :]
                 if "\\" not in rest and rest:
-                    children.add(rest)
-        return sorted(children)
+                    children.append(self._display_names.get((h, k), rest))
+        return sorted(set(children))
 
     def DeleteKey(self, hive: int, subkey: str) -> None:
         if self.fail_on_write is not None:
