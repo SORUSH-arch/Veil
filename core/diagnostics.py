@@ -185,7 +185,7 @@ def _default_dns_probe(
             resolve_fn(f"{idx}.{test_id}.bash.ws", None)
 
     kwargs: dict[str, Any] = {
-        "timeout": 4.0,
+        "timeout": 12.0,
         "trust_env": False,
         "follow_redirects": False,
         "headers": {"User-Agent": "Veil/2.0", "Accept": "application/json"},
@@ -451,6 +451,10 @@ def check_local_integrity(
         resolved = resolve_host_fn("doubleclick.net")
         if any(ip in ("0.0.0.0", "::") for ip in resolved):  # noqa: S104
             notes.append("Hosts active (doubleclick.net -> 0.0.0.0/::)")
+        elif not resolved:
+            # Windows DNS Client (Dnscache) returns WSANO_DATA (Errno 11004 -> [])
+            # for 0.0.0.0 / :: hosts-file sinkhole entries.
+            notes.append("Hosts active (doubleclick.net blocked / unresolvable)")
         else:
             issues.append(f"Hosts marker present but doubleclick.net resolved to {resolved}")
 

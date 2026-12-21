@@ -163,6 +163,10 @@ def test_local_integrity_and_full_report() -> None:
     assert ok_check.status == "pass"
     assert "Hosts active" in ok_check.detail
 
+    win_sinkhole_check = check_local_integrity(status, resolve_host_fn=lambda _h: [])
+    assert win_sinkhole_check.status == "pass"
+    assert "Hosts active" in win_sinkhole_check.detail
+
     drift_check = check_local_integrity(status, resolve_host_fn=lambda _h: ["142.250.180.1"])
     assert drift_check.status == "fail"
     assert drift_check.fix_action == "reapply_hosts"
