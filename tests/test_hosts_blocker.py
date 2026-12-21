@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
 
 from core import hosts_blocker
 from core.state_store import StateStore

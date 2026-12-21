@@ -7,14 +7,20 @@ import contextlib
 import ctypes
 import json
 import math
-import msvcrt
 import os
 import struct
 import subprocess
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    msvcrt: Any = None
 
 import httpx
 import websockets
@@ -323,10 +329,18 @@ class WebSocketCDPTransport:
 class PipeCDPTransport:
     """Zero-TCP-port CDP transport using NUL-delimited JSON over inherited anonymous pipes."""
 
-    def __init__(self, write_fd: int, read_fd: int, proc_handle: int | None = None) -> None:
+    def __init__(
+        self,
+        write_fd: int,
+        read_fd: int,
+        proc_handle: int | None = None,
+        *,
+        proc: subprocess.Popen[bytes] | None = None,
+    ) -> None:
         self._write_fd: int | None = write_fd
         self._read_fd: int | None = read_fd
         self._proc_handle = proc_handle
+        self._proc = proc
         self._buf = bytearray()
         self._closed = False
 
@@ -378,13 +392,17 @@ class PipeCDPTransport:
                 setattr(self, attr, None)
                 with contextlib.suppress(OSError):
                     os.close(fd)
-        if self._proc_handle:
+        if self._proc_handle and sys.platform == "win32":
             with contextlib.suppress(OSError):
                 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
                 kernel32.CloseHandle.restype = ctypes.c_bool
                 kernel32.CloseHandle(ctypes.c_void_p(self._proc_handle))
             self._proc_handle = None
+        if self._proc is not None:
+            with contextlib.suppress(OSError):
+                self._proc.poll()
+        self._proc = None
 
 
 class _SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -455,6 +473,8 @@ def launch_shielded_chrome_pipe(
     profile_dir: Path | None = None,
 ) -> tuple[Path, PipeCDPTransport]:
     """Launch Shielded Chrome connected over anonymous Win32 pipes (zero TCP port exposure)."""
+    if sys.platform != "win32":
+        raise RuntimeError("launch_shielded_chrome_pipe (Win32) is only supported on Windows.")
     exe = find_chrome_exe()
     if not exe:
         raise FileNotFoundError("Google Chrome executable not found in standard Windows locations.")
@@ -544,6 +564,83 @@ def launch_shielded_chrome_pipe(
     return exe, PipeCDPTransport(write_fd, read_fd, proc_handle=int(pi.hProcess or 0))
 
 
+def _setup_posix_cdp_child_fds(child_read_fd: int, child_write_fd: int) -> None:
+    """Map child pipe endpoints onto FD 3 (read) and FD 4 (write) safely inside child process."""
+    r_fd = child_read_fd
+    w_fd = child_write_fd
+    if r_fd == 4:
+        tmp = os.dup(r_fd)
+        os.close(r_fd)
+        r_fd = tmp
+    if w_fd == 3:
+        tmp = os.dup(w_fd)
+        os.close(w_fd)
+        w_fd = tmp
+    if r_fd != 3:
+        os.dup2(r_fd, 3)
+        os.close(r_fd)
+    if w_fd != 4:
+        os.dup2(w_fd, 4)
+        os.close(w_fd)
+    os.set_inheritable(3, True)
+    os.set_inheritable(4, True)
+
+
+def launch_posix_chrome_pipe(
+    chrome_bin: Path,
+    *,
+    lang: str | None = None,
+    profile_dir: Path | None = None,
+    popen_fn: Callable[..., Any] | None = None,
+) -> tuple[Path, PipeCDPTransport]:
+    """Launch Chrome/Chromium on Linux or macOS over anonymous FD 3/4 pipes (zero TCP port)."""
+    prof = profile_dir if profile_dir is not None else get_cdp_profile_dir()
+    prof.mkdir(parents=True, exist_ok=True)
+    args = build_chrome_launch_args(chrome_bin, profile_dir=prof, use_pipe=True, lang=lang)
+
+    to_chrome_r: int | None = None
+    to_chrome_w: int | None = None
+    from_chrome_r: int | None = None
+    from_chrome_w: int | None = None
+
+    def _safe_close(fd: int | None) -> None:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    try:
+        to_chrome_r, to_chrome_w = os.pipe()
+        from_chrome_r, from_chrome_w = os.pipe()
+        # Keep all pipe FDs non-inheritable in the parent; pass_fds marks child ends inheritable
+        # strictly for this spawn so concurrent Popen calls never inherit them.
+        spawner = popen_fn if popen_fn is not None else subprocess.Popen
+        c_read = to_chrome_r
+        c_write = from_chrome_w
+        proc = spawner(
+            args,
+            pass_fds=(c_read, c_write),
+            preexec_fn=lambda: _setup_posix_cdp_child_fds(c_read, c_write),
+            start_new_session=True,
+        )
+    except Exception:
+        _safe_close(to_chrome_r)
+        _safe_close(to_chrome_w)
+        _safe_close(from_chrome_r)
+        _safe_close(from_chrome_w)
+        raise
+
+    # Close child endpoints in parent exactly once after successful spawn.
+    _safe_close(to_chrome_r)
+    _safe_close(from_chrome_w)
+    if to_chrome_w is None or from_chrome_r is None:
+        raise OSError("Failed to allocate POSIX CDP pipe descriptors")
+    return chrome_bin, PipeCDPTransport(
+        to_chrome_w,
+        from_chrome_r,
+        proc=proc if isinstance(proc, subprocess.Popen) else None,
+    )
+
+
 def launch_shielded_chrome(
     port: int = CDP_PORT,
     *,
@@ -551,6 +648,8 @@ def launch_shielded_chrome(
     profile_dir: Path | None = None,
 ) -> Path:
     """Launch Shielded Chrome using legacy loopback port (fallback when pipe is unused)."""
+    if sys.platform != "win32":
+        raise RuntimeError("launch_shielded_chrome (Win32) is only supported on Windows.")
     exe = find_chrome_exe()
     if not exe:
         raise FileNotFoundError("Google Chrome executable not found in standard Windows locations.")

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
+
+import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
 
 from core.single_instance import ERROR_ALREADY_EXISTS, SingleInstanceMutex, build_tray_mutex_name
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import json
-import msvcrt
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -13,6 +13,11 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 STATE_SCHEMA_VERSION = 2
 
@@ -83,33 +88,70 @@ class StateStore:
         self.lock_path = path.with_suffix(path.suffix + ".lock")
         self.lock_timeout = lock_timeout
         self._thread_lock = threading.RLock()
+        self._lock_depth = 0
+
+    def _ensure_parent_dir(self) -> None:
+        if sys.platform != "win32":
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with contextlib.suppress(OSError):
+                os.chmod(self.path.parent, 0o700)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_parent_dir()
         with self._thread_lock:
-            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            if self._lock_depth > 0:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.lock_path), open_flags, 0o600)
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
             acquired = False
             deadline = time.monotonic() + self.lock_timeout
             try:
                 while True:
                     try:
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        if sys.platform == "win32":
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        else:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         acquired = True
                         break
-                    except OSError:
+                    except BlockingIOError:
                         if time.monotonic() >= deadline:
                             raise TimeoutError(
                                 f"Timed out waiting for state lock: {self.lock_path}"
                             ) from None
                         time.sleep(0.02)
+                    except OSError:
+                        if sys.platform != "win32":
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for state lock: {self.lock_path}"
+                            ) from None
+                        time.sleep(0.02)
+                self._lock_depth = 1
                 yield
             finally:
+                self._lock_depth = 0
                 if acquired:
                     with contextlib.suppress(OSError):
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        if sys.platform == "win32":
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
 
     def _quarantine_corrupt(self, reason: str) -> Path:
@@ -129,7 +171,12 @@ class StateStore:
         if not self.path.exists():
             return _empty_state()
         try:
-            text = self.path.read_text(encoding="utf-8")
+            if sys.platform != "win32":
+                fd = os.open(str(self.path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    text = fh.read()
+            else:
+                text = self.path.read_text(encoding="utf-8")
             parsed = json.loads(text)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._quarantine_corrupt(str(exc))
@@ -139,7 +186,7 @@ class StateStore:
         return _migrate_v1_if_needed(parsed)
 
     def _save_unlocked(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_parent_dir()
         payload = json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
         tmp_fd, tmp_name = tempfile.mkstemp(
             dir=str(self.path.parent),
@@ -149,6 +196,8 @@ class StateStore:
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                if sys.platform != "win32":
+                    os.fchmod(fh.fileno(), 0o600)
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())

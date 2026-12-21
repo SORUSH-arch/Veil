@@ -169,12 +169,14 @@ def _collect_byref_array_or_buffer_mismatches(source_dirs: tuple[str, ...]) -> l
 
 
 def test_all_win32_ctypes_bindings_declare_argtypes_and_restype() -> None:
-    missing = _collect_unbound_win32_calls(("core", "service", "ui"))
+    missing = _collect_unbound_win32_calls(("core", "service", "ui", "backends/windows"))
     assert missing == [], "Unannotated Win32 ctypes calls found:\n" + "\n".join(missing)
 
 
 def test_no_ctypes_byref_on_arrays_or_buffers() -> None:
-    issues = _collect_byref_array_or_buffer_mismatches(("core", "service", "ui"))
+    issues = _collect_byref_array_or_buffer_mismatches(
+        ("core", "service", "ui", "backends/windows")
+    )
     assert issues == [], "Invalid ctypes.byref(array/buffer) calls found:\n" + "\n".join(issues)
 
 

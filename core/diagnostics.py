@@ -14,10 +14,12 @@ from typing import Any
 import httpx
 
 from core.ip_detector import ExitInfo
-from core.win_timezone import (
+from core.platform_protocol import PlatformCapabilities
+from core.tz_data import (
     effective_utc_offset_minutes,
     iana_to_windows_tz,
-    load_bundled_cldr_map,
+    is_valid_iana_tz,
+    windows_tz_to_sample_iana,
 )
 
 MAX_DNS_PROBE_BYTES = 65_536
@@ -60,18 +62,14 @@ class DiagnosticsReport:
 
 
 def _windows_tz_to_sample_iana(win_tz_id: str) -> str | None:
-    _by_terr, by_def = load_bundled_cldr_map()
-    for iana, mapped in by_def.items():
-        if mapped == win_tz_id:
-            return iana
-    return None
+    return windows_tz_to_sample_iana(win_tz_id)
 
 
 def check_timezone_parity(
     exit_info: ExitInfo | None,
-    active_windows_tz: str,
+    active_os_tz: str,
 ) -> DiagnosticCheck:
-    """Compare effective UTC offset + DST of VPN exit vs active Windows timezone."""
+    """Compare effective UTC offset + DST of VPN exit vs active OS timezone (IANA or Windows)."""
     if exit_info is None or not exit_info.iana_tz:
         return DiagnosticCheck(
             key="timezone",
@@ -82,18 +80,56 @@ def check_timezone_parity(
             fix_action="refresh_ip",
         )
 
-    target_win_tz = iana_to_windows_tz(exit_info.iana_tz, exit_info.country_code)
-    if target_win_tz and target_win_tz == active_windows_tz:
+    # 1. Direct IANA match (Linux/macOS or normalized IANA status).
+    if active_os_tz and active_os_tz == exit_info.iana_tz:
         return DiagnosticCheck(
             key="timezone",
             title="Timezone Parity",
             status="pass",
-            summary=f"Matched ({active_windows_tz})",
-            detail=f"Exit {exit_info.iana_tz} maps directly to active OS TZ {active_windows_tz}.",
+            summary=f"Matched ({active_os_tz})",
+            detail=f"Active OS timezone matches VPN exit {exit_info.iana_tz}.",
         )
 
     exit_off = effective_utc_offset_minutes(exit_info.iana_tz)
-    active_iana = _windows_tz_to_sample_iana(active_windows_tz)
+
+    # 2. Direct IANA effective UTC offset parity (e.g., Europe/Berlin vs Europe/Paris).
+    if active_os_tz and is_valid_iana_tz(active_os_tz):
+        active_iana_off = effective_utc_offset_minutes(active_os_tz)
+        if exit_off is not None and active_iana_off is not None and exit_off == active_iana_off:
+            return DiagnosticCheck(
+                key="timezone",
+                title="Timezone Parity",
+                status="pass",
+                summary=f"Equivalent UTC offset ({exit_info.utc_offset})",
+                detail=(
+                    f"Active OS TZ '{active_os_tz}' matches the effective UTC offset of "
+                    f"{exit_info.iana_tz}."
+                ),
+            )
+        return DiagnosticCheck(
+            key="timezone",
+            title="Timezone Parity",
+            status="fail",
+            summary=f"Mismatch: OS is '{active_os_tz}', VPN is '{exit_info.iana_tz}'",
+            detail=(
+                f"Detected exit {exit_info.iana_tz} ({exit_info.utc_offset}) does not match "
+                f"active OS TZ '{active_os_tz}'."
+            ),
+            fix_action="sync_timezone",
+        )
+
+    # 3. Windows CLDR mapping parity.
+    target_win_tz = iana_to_windows_tz(exit_info.iana_tz, exit_info.country_code)
+    if target_win_tz and target_win_tz == active_os_tz:
+        return DiagnosticCheck(
+            key="timezone",
+            title="Timezone Parity",
+            status="pass",
+            summary=f"Matched ({active_os_tz})",
+            detail=f"Exit {exit_info.iana_tz} maps directly to active OS TZ {active_os_tz}.",
+        )
+
+    active_iana = _windows_tz_to_sample_iana(active_os_tz)
     active_off = effective_utc_offset_minutes(active_iana) if active_iana else None
 
     if exit_off is not None and active_off is not None and exit_off == active_off:
@@ -103,7 +139,7 @@ def check_timezone_parity(
             status="pass",
             summary=f"Equivalent UTC offset ({exit_info.utc_offset})",
             detail=(
-                f"Active OS TZ '{active_windows_tz}' matches the effective UTC offset of "
+                f"Active OS TZ '{active_os_tz}' matches the effective UTC offset of "
                 f"{exit_info.iana_tz} (target '{target_win_tz}')."
             ),
         )
@@ -113,11 +149,11 @@ def check_timezone_parity(
         title="Timezone Parity",
         status="fail",
         summary=(
-            f"Mismatch: OS is '{active_windows_tz}', VPN is '{target_win_tz or exit_info.iana_tz}'"
+            f"Mismatch: OS is '{active_os_tz}', VPN is '{target_win_tz or exit_info.iana_tz}'"
         ),
         detail=(
             f"Detected exit {exit_info.iana_tz} ({exit_info.utc_offset}) does not match "
-            f"active Windows TZ '{active_windows_tz}'."
+            f"active OS TZ '{active_os_tz}'."
         ),
         fix_action="sync_timezone",
     )
@@ -193,6 +229,7 @@ def check_dns_resolvers(
     *,
     proxy_mode: bool = False,
     probe_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    capabilities: PlatformCapabilities | None = None,
 ) -> DiagnosticCheck:
     """Classify active recursive DNS resolvers without false-failing on public privacy DNS."""
     if proxy_mode:
@@ -252,14 +289,24 @@ def check_dns_resolvers(
         if exit_cc and cc and cc != exit_cc:
             non_public_foreign.append(f"{ip} ({org or 'Unknown'}, {cc})")
 
+    if capabilities is None or capabilities.os_name == "windows":
+        dns_fix: str | None = "enable_smhnr"
+        split_summary = "SMHNR / Split DNS leak detected"
+    elif capabilities.supports_dns_racing_guard:
+        dns_fix = "enable_dns_guard"
+        split_summary = "Split DNS / Multi-interface leak detected"
+    else:
+        dns_fix = "flush_dns"
+        split_summary = "Split DNS leak detected (manage via VPN DNS / pf)"
+
     if non_public_foreign and len(countries) > 1:
         return DiagnosticCheck(
             key="dns",
             title="DNS Resolver Check",
             status="fail",
-            summary="SMHNR / Split DNS leak detected",
+            summary=split_summary,
             detail="Mixed resolvers across countries: " + ", ".join(non_public_foreign),
-            fix_action="enable_smhnr",
+            fix_action=dns_fix,
         )
     if non_public_foreign:
         return DiagnosticCheck(
@@ -268,7 +315,7 @@ def check_dns_resolvers(
             status="fail",
             summary="Possible ISP DNS leak detected",
             detail="Foreign residential/ISP resolver(s): " + ", ".join(non_public_foreign),
-            fix_action="enable_smhnr",
+            fix_action=dns_fix,
         )
     if saw_vpn_match:
         return DiagnosticCheck(
@@ -418,14 +465,17 @@ def check_local_integrity(
         notes.append("WebRTC UDP block: ON")
     if backend_status.get("smhnr_disabled"):
         notes.append("SMHNR: Disabled")
+    elif backend_status.get("dns_guard_active"):
+        notes.append("DNS Leak Guard: ON")
     if backend_status.get("location_blocked"):
         notes.append("OS Location: Blocked")
 
-    wfp = backend_status.get("wfp") or {}
-    if wfp.get("kill_switch_active"):
-        notes.append(f"WFP Kill Switch: ON ({wfp.get('kill_switch_filters', 0)} filters)")
-    elif (wfp.get("vpn_coexistence") or {}).get("conflict"):
-        notes.append(f"Kill Switch: Managed by {wfp['vpn_coexistence'].get('managed_by')}")
+    fw = backend_status.get("firewall") or backend_status.get("wfp") or {}
+    fw_engine = str(fw.get("engine") or "WFP")
+    if fw.get("kill_switch_active"):
+        notes.append(f"{fw_engine} Kill Switch: ON ({fw.get('kill_switch_filters', 0)} filters)")
+    elif (fw.get("vpn_coexistence") or {}).get("conflict"):
+        notes.append(f"Kill Switch: Managed by {fw['vpn_coexistence'].get('managed_by')}")
 
     transitions = backend_status.get("ipv6_transitions") or {}
     inactive_states = {"", "offline", "disabled", "default", "unknown", "error"}
@@ -472,11 +522,18 @@ def run_leak_self_test(
     dns_probe_fn: Callable[[], list[dict[str, Any]]] | None = None,
     ipv6_probe_fn: Callable[[], dict[str, Any] | None] | None = None,
     resolve_host_fn: Callable[[str], list[str]] = _default_resolve_host,
+    capabilities: PlatformCapabilities | None = None,
 ) -> DiagnosticsReport:
     """Execute all 4 leak self-test checks and return a structured DiagnosticsReport."""
+    active_tz = str(backend_status.get("active_iana_tz") or backend_status.get("active_tz") or "")
     checks = [
-        check_timezone_parity(exit_info, str(backend_status.get("active_tz") or "")),
-        check_dns_resolvers(exit_info, proxy_mode=proxy_mode, probe_fn=dns_probe_fn),
+        check_timezone_parity(exit_info, active_tz),
+        check_dns_resolvers(
+            exit_info,
+            proxy_mode=proxy_mode,
+            probe_fn=dns_probe_fn,
+            capabilities=capabilities,
+        ),
         check_ipv6_egress(exit_info, proxy_mode=proxy_mode, probe_fn=ipv6_probe_fn),
         check_local_integrity(backend_status, resolve_host_fn=resolve_host_fn),
     ]

@@ -1,7 +1,7 @@
 [project]
 name = "veil"
 version = "2.0.0"
-description = "Veil — Windows System Privacy Shield"
+description = "Veil — Cross-Platform System Privacy Shield"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",
@@ -19,7 +19,7 @@ dev = [
     "mypy>=1.14",
     "respx>=0.22",
     "pyinstaller>=6.12",
-    "pywin32-ctypes>=0.2.3",
+    "pywin32-ctypes>=0.2.3; sys_platform == 'win32'",
 ]
 
 [tool.ruff]

@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import os
-import re
 import tempfile
 from pathlib import Path
 
+from core.hosts_common import (
+    END_MARKER,
+    LEGACY_END_MARKER,
+    LEGACY_START_MARKER,
+    START_MARKER,
+    TRACKER_DOMAINS,
+    build_enabled_hosts_content,
+    detect_newline,
+    has_veil_marker,
+    strip_veil_blocks,
+)
 from core.paths import get_service_state_file
 from core.state_store import StateStore
 from core.sys_utils import (
@@ -22,75 +32,21 @@ from core.sys_utils import (
     set_file_attributes,
 )
 
-LEGACY_START_MARKER = "# >>> VEIL-ADBLOCK-START"
-LEGACY_END_MARKER = "# <<< VEIL-ADBLOCK-END"
-START_MARKER = "# >>> VEIL START"
-END_MARKER = "# <<< VEIL END"
+__all__ = [
+    "END_MARKER",
+    "LEGACY_END_MARKER",
+    "LEGACY_START_MARKER",
+    "START_MARKER",
+    "TRACKER_DOMAINS",
+    "disable_hosts_blocker",
+    "enable_hosts_blocker",
+    "get_hosts_path",
+    "is_hosts_blocker_enabled",
+    "strip_veil_blocks",
+]
 
-TRACKER_DOMAINS: tuple[str, ...] = (
-    # Google Ads & Analytics
-    "googleadservices.com",
-    "www.googleadservices.com",
-    "pagead2.googlesyndication.com",
-    "tpc.googlesyndication.com",
-    "adservice.google.com",
-    "doubleclick.net",
-    "ad.doubleclick.net",
-    "stats.g.doubleclick.net",
-    "cm.g.doubleclick.net",
-    "google-analytics.com",
-    "www.google-analytics.com",
-    "ssl.google-analytics.com",
-    "analytics.google.com",
-    "googletagmanager.com",
-    "www.googletagmanager.com",
-    # Ad Networks & Trackers
-    "scorecardresearch.com",
-    "sb.scorecardresearch.com",
-    "cdn.taboola.com",
-    "trc.taboola.com",
-    "widgets.outbrain.com",
-    "log.outbrainimg.com",
-    "static.criteo.net",
-    "gum.criteo.com",
-    "ib.adnxs.com",
-    "acdn.adnxs.com",
-    "pixel.advertising.com",
-    "ads.pubmatic.com",
-    "pixel.rubiconproject.com",
-    "securepubads.g.doubleclick.net",
-    "amazon-adsystem.com",
-    "aax.amazon-adsystem.com",
-    "c.amazon-adsystem.com",
-    "bat.bing.com",
-    "ads.yahoo.com",
-    "analytics.yahoo.com",
-    # Session Replay & Product Analytics
-    "static.hotjar.com",
-    "script.hotjar.com",
-    "vars.hotjar.com",
-    "api.mixpanel.com",
-    "cdn.mxpnl.com",
-    "api.segment.io",
-    "cdn.segment.com",
-    "api.amplitude.com",
-    "cdn.amplitude.com",
-    "rs.fullstory.com",
-    "edge.fullstory.com",
-    "clarity.ms",
-    "www.clarity.ms",
-    # Social & Browser Trackers
-    "pixel.facebook.com",
-    "an.facebook.com",
-    "analytics.tiktok.com",
-    "ads-api.twitter.com",
-    "analytics.twitter.com",
-    "px.ads.linkedin.com",
-    "snap.licdn.com",
-    "ct.pinterest.com",
-    "telemetry.mozilla.org",
-    "incoming.telemetry.mozilla.org",
-)
+_detect_newline = detect_newline
+_has_veil_marker = has_veil_marker
 
 
 def get_hosts_path() -> Path:
@@ -105,36 +61,6 @@ def _assert_safe_hosts_target(hosts_path: Path) -> None:
         raise SecurityError(
             f"Refusing to touch hosts: target is a symlink/reparse point: {hosts_path}"
         )
-
-
-def _detect_newline(text: str) -> str:
-    return "\r\n" if "\r\n" in text else "\n"
-
-
-def strip_veil_blocks(text: str) -> str:
-    """Strip both legacy VEIL-ADBLOCK-* and v2 VEIL * blocks, recovering truncated blocks."""
-    newline = _detect_newline(text)
-    cleaned = text
-    for start, end in (
-        (LEGACY_START_MARKER, LEGACY_END_MARKER),
-        (START_MARKER, END_MARKER),
-    ):
-        paired = re.compile(
-            rf"(?:\r?\n)?{re.escape(start)}.*?{re.escape(end)}(?:\r?\n)?",
-            flags=re.DOTALL,
-        )
-        cleaned = re.sub(paired, newline, cleaned)
-        # Recover truncated block where a crash left a start marker with no end marker.
-        if start in cleaned:
-            idx = cleaned.find(start)
-            cleaned = cleaned[:idx]
-
-    stripped = cleaned.rstrip("\r\n")
-    return (stripped + newline) if stripped else ""
-
-
-def _has_veil_marker(text: str) -> bool:
-    return START_MARKER in text or LEGACY_START_MARKER in text
 
 
 def is_hosts_blocker_enabled(*, hosts_path: Path | None = None) -> bool:
@@ -202,17 +128,7 @@ def enable_hosts_blocker(
     _assert_safe_hosts_target(target)
 
     original = target.read_bytes().decode("utf-8", errors="replace") if target.exists() else ""
-    newline = _detect_newline(original)
-    base = strip_veil_blocks(original)
-
-    block_lines = [START_MARKER]
-    for domain in TRACKER_DOMAINS:
-        block_lines.append(f"0.0.0.0 {domain}")
-        block_lines.append(f":: {domain}")
-    block_lines.append(END_MARKER)
-
-    prefix = (base + newline) if base else ""
-    new_content = prefix + newline.join(block_lines) + newline
+    new_content = build_enabled_hosts_content(original, domains=TRACKER_DOMAINS)
 
     st = _get_store(store)
     st.record_apply(

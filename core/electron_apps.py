@@ -5,36 +5,22 @@ from __future__ import annotations
 import ctypes
 import subprocess
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 
+from core.electron_common import (
+    KNOWN_ELECTRON_APPS_WINDOWS,
+    ElectronAppInstance,
+    dedupe_and_mark_stale,
+)
 from core.sys_utils import get_system_directory
 
-KNOWN_ELECTRON_APPS: dict[str, tuple[str, ...]] = {
-    "ChatGPT": ("chatgpt.exe",),
-    "Claude": ("claude.exe",),
-    "Discord": ("discord.exe",),
-    "Slack": ("slack.exe",),
-    "VS Code": ("code.exe",),
-}
+KNOWN_ELECTRON_APPS: dict[str, tuple[str, ...]] = dict(KNOWN_ELECTRON_APPS_WINDOWS)
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WM_CLOSE = 0x0010
 _FILETIME_EPOCH_DIFF = 116444736000000000  # 100ns ticks between 1601-01-01 and 1970-01-01
-
-
-@dataclass(frozen=True)
-class ElectronAppInstance:
-    display_name: str
-    exe_name: str
-    pid: int
-    exe_path: str | None
-    started_at_utc: datetime
-    aumid: str | None
-    launch_kind: str  # "msix" | "squirrel" | "direct"
-    needs_restart: bool
 
 
 class _FILETIME(ctypes.Structure):
@@ -238,41 +224,14 @@ def find_stale_electron_apps(
         return []
     lister = process_lister if process_lister is not None else _win32_list_processes
     procs = lister()
-
-    # Electron spawns multi-process trees; group by display_name keeping earliest start time.
-    by_app: dict[str, ElectronAppInstance] = {}
-    for proc in procs:
-        exe_name = str(proc.get("exe_name") or "")
-        display = exe_map.get(exe_name.lower())
-        if not display:
-            continue
-        started = proc.get("started_at_utc")
-        if not isinstance(started, datetime):
-            continue
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=UTC)
-        exe_path = str(proc["exe_path"]) if proc.get("exe_path") else None
-        aumid = str(proc["aumid"]) if proc.get("aumid") else None
-        pid_raw = proc.get("pid", 0)
-        pid = int(pid_raw) if isinstance(pid_raw, int) else 0
-        kind = classify_launch_kind(exe_path, aumid, exists_fn=exists_fn)
-        needs = bool(last_tz_change_utc is not None and started < last_tz_change_utc)
-
-        candidate = ElectronAppInstance(
-            display_name=display,
-            exe_name=exe_name,
-            pid=pid,
-            exe_path=exe_path,
-            started_at_utc=started,
-            aumid=aumid,
-            launch_kind=kind,
-            needs_restart=needs,
-        )
-        prev = by_app.get(display)
-        if prev is None or candidate.started_at_utc < prev.started_at_utc:
-            by_app[display] = candidate
-
-    return sorted(by_app.values(), key=lambda inst: inst.display_name.lower())
+    return dedupe_and_mark_stale(
+        procs,
+        exe_map,
+        last_tz_change_utc,
+        classify_kind=lambda exe_p, aumid_v: classify_launch_kind(
+            exe_p, aumid_v, exists_fn=exists_fn
+        ),
+    )
 
 
 def _send_wm_close_to_pid(target_pid: int) -> bool:

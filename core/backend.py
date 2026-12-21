@@ -209,8 +209,24 @@ class LocalPrivilegedBackend:
             "pause_until_utc": pause_stat["pause_until_utc"],
         }
 
-    def sync_timezone(self, win_tz_id: str) -> dict[str, Any]:
-        active = apply_windows_tz(win_tz_id, store=self.store)
+    def sync_timezone(
+        self,
+        win_tz_id: str | None = None,
+        *,
+        tz_id: str | None = None,
+        country_code: str = "",
+    ) -> dict[str, Any]:
+        target = win_tz_id if win_tz_id is not None else tz_id
+        if not target:
+            raise ValueError("sync_timezone requires 'win_tz_id' or 'tz_id'")
+        if "/" in target:
+            from core.tz_data import iana_to_windows_tz
+
+            mapped = iana_to_windows_tz(target, country_code)
+            if not mapped:
+                raise ValueError(f"Could not map IANA timezone {target!r} to Windows TZ ID")
+            target = mapped
+        active = apply_windows_tz(target, store=self.store)
         return {"ok": True, "active_tz": active}
 
     def restore_timezone(self) -> dict[str, Any]:
@@ -252,14 +268,21 @@ class LocalPrivilegedBackend:
             return enable_smhnr_protection(store=self.store)
         return restore_smhnr(store=self.store)
 
+    def set_dns_leak_guard(self, enabled: bool) -> dict[str, Any]:
+        return self.set_smhnr(enabled)
+
     def set_location_guard(
         self,
         enabled: bool,
         *,
         disable_tzautoupdate: bool = False,
+        disable_auto_timezone: bool | None = None,
     ) -> dict[str, Any]:
+        disable_auto = (
+            disable_auto_timezone if disable_auto_timezone is not None else disable_tzautoupdate
+        )
         if enabled:
-            block_windows_location(store=self.store, disable_tzautoupdate=disable_tzautoupdate)
+            block_windows_location(store=self.store, disable_tzautoupdate=disable_auto)
             return {"ok": True, "enabled": True}
         restored = restore_windows_location(store=self.store)
         return {"ok": True, "enabled": False, "restored": restored}
@@ -277,15 +300,21 @@ class LocalPrivilegedBackend:
         *,
         allow_tunneled_v6: bool = True,
         vpn_luid: int | None = None,
+        vpn_interface: str | int | None = None,
     ) -> dict[str, Any]:
+        resolved_luid = (
+            vpn_luid
+            if vpn_luid is not None
+            else (vpn_interface if isinstance(vpn_interface, int) else None)
+        )
         if enabled:
             self._last_v6_kwargs = {
                 "allow_tunneled_v6": allow_tunneled_v6,
-                "vpn_luid": vpn_luid,
+                "vpn_luid": resolved_luid,
             }
             return self.wfp.enable_ipv6_guard(
                 allow_tunneled_v6=allow_tunneled_v6,
-                vpn_luid=vpn_luid,
+                vpn_luid=resolved_luid,
             )
         return self.wfp.disable_ipv6_guard()
 
@@ -295,18 +324,24 @@ class LocalPrivilegedBackend:
         *,
         lan_exclusion: bool = True,
         vpn_luid: int | None = None,
+        vpn_interface: str | int | None = None,
         vpn_app_paths: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
     ) -> dict[str, Any]:
+        resolved_luid = (
+            vpn_luid
+            if vpn_luid is not None
+            else (vpn_interface if isinstance(vpn_interface, int) else None)
+        )
         if enabled:
             self._last_ks_kwargs = {
                 "mode": mode,
                 "lan_exclusion": lan_exclusion,
                 "lan_mdns_allow": lan_mdns_allow,
                 "custom_lan_cidrs": list(custom_lan_cidrs or ()),
-                "vpn_luid": vpn_luid,
+                "vpn_luid": resolved_luid,
                 "vpn_app_paths": list(vpn_app_paths or ()),
             }
             return self.wfp.enable_kill_switch(**self._last_ks_kwargs)

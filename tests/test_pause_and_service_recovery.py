@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
 
 from core.backend import LocalPrivilegedBackend
 from core.pause_manager import NetworkPauseManager

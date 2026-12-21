@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
 
 from core.backend import LocalPrivilegedBackend
 from core.ipc_client import PipePrivilegedBackend, ServiceRPCError

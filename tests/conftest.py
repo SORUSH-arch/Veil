@@ -1,15 +1,29 @@
-"""Global pytest fixtures guaranteeing zero live Windows host mutations."""
+"""Global pytest fixtures guaranteeing zero live host mutations on Windows, Linux, and macOS."""
 
 from __future__ import annotations
 
 import subprocess
-import winreg
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+
+if sys.platform == "win32":
+    import winreg as _winreg
+
+    winreg: Any = _winreg
+else:
+    winreg = None
+
+_REG_SZ = winreg.REG_SZ if winreg is not None else 1
+_KEY_READ = winreg.KEY_READ if winreg is not None else 0x20019
+_KEY_ALL_ACCESS = winreg.KEY_ALL_ACCESS if winreg is not None else 0xF003F
+_KEY_SET_VALUE = winreg.KEY_SET_VALUE if winreg is not None else 0x0002
+_KEY_WRITE = winreg.KEY_WRITE if winreg is not None else 0x20006
+_KEY_WOW64_64KEY = winreg.KEY_WOW64_64KEY if winreg is not None else 0x0100
 
 
 def _norm_key(subkey: str) -> str:
@@ -55,7 +69,7 @@ class FakeRegistry:
         subkey: str,
         name: str,
         value: Any,
-        reg_type: int = winreg.REG_SZ,
+        reg_type: int = _REG_SZ,
     ) -> None:
         self.seed_key(hive, subkey)
         self._keys[(hive, _norm_key(subkey))][name] = (value, reg_type)
@@ -78,7 +92,7 @@ class FakeRegistry:
         hive: int,
         subkey: str,
         reserved: int = 0,
-        access: int = winreg.KEY_READ,
+        access: int = _KEY_READ,
     ) -> _FakeKeyHandle:
         del reserved
         self.observed_access.append((hive, subkey, access))
@@ -93,7 +107,7 @@ class FakeRegistry:
         hive: int,
         subkey: str,
         reserved: int = 0,
-        access: int = winreg.KEY_ALL_ACCESS,
+        access: int = _KEY_ALL_ACCESS,
     ) -> _FakeKeyHandle:
         del reserved
         self.observed_access.append((hive, subkey, access))
@@ -120,7 +134,7 @@ class FakeRegistry:
         del reserved
         if self.fail_on_write is not None:
             raise self.fail_on_write
-        if not (key.access & (winreg.KEY_SET_VALUE | winreg.KEY_WRITE | winreg.KEY_ALL_ACCESS)):
+        if not (key.access & (_KEY_SET_VALUE | _KEY_WRITE | _KEY_ALL_ACCESS)):
             raise PermissionError("Key not opened for write access")
         self._keys[(key.hive, key.path)][name] = (value, reg_type)
 
@@ -158,7 +172,7 @@ class FakeRegistry:
         self,
         hive: int,
         subkey: str,
-        access: int = winreg.KEY_WOW64_64KEY,
+        access: int = _KEY_WOW64_64KEY,
         reserved: int = 0,
     ) -> None:
         del reserved
@@ -185,6 +199,8 @@ class FakeRegistry:
         return len(children), len(bucket), 0
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeRegistry:
+        if winreg is None:
+            pytest.skip("FakeRegistry requires Windows winreg module")
         monkeypatch.setattr(winreg, "OpenKeyEx", self.OpenKeyEx)
         monkeypatch.setattr(winreg, "CreateKeyEx", self.CreateKeyEx)
         monkeypatch.setattr(winreg, "QueryValueEx", self.QueryValueEx)
@@ -235,42 +251,52 @@ def block_live_host_mutations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 
     monkeypatch.setattr(subprocess, "run", _blocked_subprocess)
     monkeypatch.setattr(subprocess, "Popen", _blocked_subprocess)
-    for fn_name in (
-        "OpenKeyEx",
-        "CreateKeyEx",
-        "SetValueEx",
-        "DeleteValue",
-        "DeleteKey",
-        "DeleteKeyEx",
-        "QueryValueEx",
-        "EnumKey",
-        "EnumValue",
-        "QueryInfoKey",
-    ):
-        monkeypatch.setattr(winreg, fn_name, _blocked_winreg)
+    if winreg is not None:
+        for fn_name in (
+            "OpenKeyEx",
+            "CreateKeyEx",
+            "SetValueEx",
+            "DeleteValue",
+            "DeleteKey",
+            "DeleteKeyEx",
+            "QueryValueEx",
+            "EnumKey",
+            "EnumValue",
+            "QueryInfoKey",
+        ):
+            monkeypatch.setattr(winreg, fn_name, _blocked_winreg)
     monkeypatch.setattr(httpx.Client, "send", _blocked_http_send)
     monkeypatch.setattr(httpx.AsyncClient, "send", _blocked_async_http_send)
 
-    # Isolate all Veil paths and fake System32 into tmp_path when modules exist.
+    # Isolate all Veil paths and fake System32 / POSIX system dirs into tmp_path.
     fake_programdata = tmp_path / "programdata" / "Veil"
     fake_appdata = tmp_path / "appdata" / "Veil"
     fake_localappdata = tmp_path / "localappdata" / "Veil"
     fake_system32 = tmp_path / "System32"
+    fake_etc = tmp_path / "etc"
+    fake_run = tmp_path / "run" / "veil"
     (fake_system32 / "drivers" / "etc").mkdir(parents=True, exist_ok=True)
+    fake_etc.mkdir(parents=True, exist_ok=True)
+    fake_run.mkdir(parents=True, exist_ok=True)
 
     try:
         import core.paths as paths_mod
 
-        monkeypatch.setattr(paths_mod, "get_service_state_dir", lambda: fake_programdata)
-        monkeypatch.setattr(paths_mod, "get_user_config_dir", lambda: fake_appdata)
-        monkeypatch.setattr(paths_mod, "get_user_data_dir", lambda: fake_localappdata)
+        monkeypatch.setattr(paths_mod, "get_service_state_dir", lambda **_kw: fake_programdata)
+        monkeypatch.setattr(paths_mod, "get_user_config_dir", lambda **_kw: fake_appdata)
+        monkeypatch.setattr(paths_mod, "get_user_data_dir", lambda **_kw: fake_localappdata)
+        monkeypatch.setattr(
+            paths_mod, "get_daemon_socket_path", lambda **_kw: fake_run / "veil.sock"
+        )
+        monkeypatch.setattr(paths_mod, "get_hosts_file_path", lambda **_kw: fake_etc / "hosts")
     except ImportError:
         pass
 
-    try:
-        import core.sys_utils as sys_utils_mod
+    if sys.platform == "win32":
+        try:
+            import core.sys_utils as sys_utils_mod
 
-        monkeypatch.setattr(sys_utils_mod, "get_system_directory", lambda: fake_system32)
-        monkeypatch.setattr(sys_utils_mod, "flush_dns_cache", lambda: True)
-    except ImportError:
-        pass
+            monkeypatch.setattr(sys_utils_mod, "get_system_directory", lambda: fake_system32)
+            monkeypatch.setattr(sys_utils_mod, "flush_dns_cache", lambda: True)
+        except ImportError:
+            pass

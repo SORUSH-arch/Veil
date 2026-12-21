@@ -6,9 +6,10 @@ import contextlib
 import ipaddress
 import json
 import os
+import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
@@ -38,7 +39,7 @@ class UserConfig:
     restore_on_quit: bool = False
     window_geometry_b64: str = ""
 
-    def validate(self) -> None:
+    def validate(self, *, target_os: str | None = None) -> None:
         if self.schema_version != CONFIG_SCHEMA_VERSION:
             raise ValueError(
                 f"Unsupported config schema_version: {self.schema_version} "
@@ -55,6 +56,8 @@ class UserConfig:
             validated_cidrs.append(str(net))
         self.custom_lan_cidrs = validated_cidrs
 
+        plat = (target_os or sys.platform).lower()
+        is_windows = plat.startswith("win")
         validated_apps: list[str] = []
         for raw_app in self.vpn_app_paths:
             if not isinstance(raw_app, str):
@@ -64,10 +67,16 @@ class UserConfig:
                 continue
             if ".." in cleaned or any(ord(c) < 32 for c in cleaned):
                 raise ValueError(f"Invalid characters in VPN app path: {raw_app!r}")
-            p = PureWindowsPath(cleaned)
-            if not p.is_absolute() or p.suffix.lower() != ".exe":
-                raise ValueError(f"VPN app path must be an absolute .exe path: {raw_app!r}")
-            validated_apps.append(str(p))
+            if is_windows:
+                p_win = PureWindowsPath(cleaned)
+                if not p_win.is_absolute() or p_win.suffix.lower() != ".exe":
+                    raise ValueError(f"VPN app path must be an absolute .exe path: {raw_app!r}")
+                validated_apps.append(str(p_win))
+            else:
+                p_posix = PurePosixPath(cleaned)
+                if not p_posix.is_absolute() or not p_posix.name:
+                    raise ValueError(f"VPN app path must be an absolute POSIX path: {raw_app!r}")
+                validated_apps.append(str(p_posix))
         self.vpn_app_paths = validated_apps
 
         if not self.provider_order:

@@ -238,11 +238,13 @@ def test_wfp_driver_guid_cidr_and_condition_marshaling() -> None:
 
 def test_win32_wfp_driver_sets_uint32_restypes_and_handles_already_exists() -> None:
     import ctypes
+    import sys
 
-    # Read-only DLL symbol inspection (zero WFP engine calls)
-    real_drv = wfp_engine.Win32WFPDriver()
-    for fn_name in wfp_engine.Win32WFPDriver._DWORD_FUNCS:
-        assert getattr(real_drv._fwpuclnt, fn_name).restype is ctypes.c_uint32
+    if sys.platform == "win32":
+        # Read-only DLL symbol inspection (zero WFP engine calls)
+        real_drv = wfp_engine.Win32WFPDriver()
+        for fn_name in wfp_engine.Win32WFPDriver._DWORD_FUNCS:
+            assert getattr(real_drv._fwpuclnt, fn_name).restype is ctypes.c_uint32
 
     class _FakeFwpuclnt:
         def FwpmSubLayerAdd0(self, _h: object, _sub: object, _sd: object) -> int:

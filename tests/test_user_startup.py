@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import subprocess
-import winreg
+import sys
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
+
+import winreg
 
 from core import user_startup, win_startup
 from tests.conftest import FakeRegistry

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
-import winreg
+import sys
 from pathlib import Path
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
+
+import winreg
 
 from core import browser_policies
 from core.browser_policies import BrowserPolicyOptions

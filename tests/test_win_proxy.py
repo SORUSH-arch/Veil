@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-import winreg
+import sys
 from pathlib import Path
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
+
+import winreg
 
 from core import win_proxy
 from core.state_store import StateStore

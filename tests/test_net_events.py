@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
+
+import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows-only module tests", allow_module_level=True)
 
 from core.net_events import HybridNetworkMonitor
 

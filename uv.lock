@@ -474,7 +474,7 @@ dev = [
     { name = "pyinstaller" },
     { name = "pytest" },
     { name = "pytest-qt" },
-    { name = "pywin32-ctypes" },
+    { name = "pywin32-ctypes", marker = "sys_platform == 'win32'" },
     { name = "respx" },
     { name = "ruff" },
 ]
@@ -494,7 +494,7 @@ dev = [
     { name = "pyinstaller", specifier = ">=6.12" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-qt", specifier = ">=4.4" },
-    { name = "pywin32-ctypes", specifier = ">=0.2.3" },
+    { name = "pywin32-ctypes", marker = "sys_platform == 'win32'", specifier = ">=0.2.3" },
     { name = "respx", specifier = ">=0.22" },
     { name = "ruff", specifier = ">=0.9" },
 ]
