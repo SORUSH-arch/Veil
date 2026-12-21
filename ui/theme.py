@@ -102,6 +102,13 @@ def sync_dwm_window_chrome(widget: QWidget, *, dark: bool) -> None:
         if not hwnd:
             return
         dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_int32
         dark_flag = ctypes.c_int(1 if dark else 0)
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),

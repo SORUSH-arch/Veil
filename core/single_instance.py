@@ -20,12 +20,47 @@ class _TOKEN_USER(ctypes.Structure):
     _fields_ = [("User", _SID_AND_ATTRIBUTES)]
 
 
+def _bind_kernel32_mutex(kernel32: Any) -> None:
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.ReleaseMutex.restype = ctypes.c_bool
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+
+
 def get_current_user_sid() -> str:
     """Resolve the current user's Windows SID string (or sanitized username fallback)."""
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
         kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.OpenProcessToken.restype = ctypes.c_bool
+        advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        advapi32.GetTokenInformation.restype = ctypes.c_bool
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        advapi32.ConvertSidToStringSidW.restype = ctypes.c_bool
+
         h_token = ctypes.c_void_p()
         if not advapi32.OpenProcessToken(
             kernel32.GetCurrentProcess(), ctypes.c_uint32(TOKEN_QUERY), ctypes.byref(h_token)
@@ -49,7 +84,7 @@ def get_current_user_sid() -> str:
                 if sid_str_ptr.value:
                     return str(sid_str_ptr.value)
             finally:
-                kernel32.LocalFree(sid_str_ptr)
+                kernel32.LocalFree(ctypes.cast(sid_str_ptr, ctypes.c_void_p))
         finally:
             kernel32.CloseHandle(h_token)
     except (OSError, AttributeError):
@@ -80,7 +115,7 @@ class SingleInstanceMutex:
             kernel32 if kernel32 is not None else ctypes.WinDLL("kernel32", use_last_error=True)
         )
         if isinstance(self._kernel32, ctypes.CDLL):
-            self._kernel32.CreateMutexW.restype = ctypes.c_void_p
+            _bind_kernel32_mutex(self._kernel32)
         self._handle: int | None = None
         self.acquired: bool = False
 
@@ -90,7 +125,9 @@ class SingleInstanceMutex:
             return self.acquired
         handle = self._kernel32.CreateMutexW(None, True, ctypes.c_wchar_p(self.name))
         last_err = (
-            self._kernel32.GetLastError()
+            ctypes.get_last_error()
+            if isinstance(self._kernel32, ctypes.CDLL)
+            else self._kernel32.GetLastError()
             if hasattr(self._kernel32, "GetLastError")
             else ctypes.get_last_error()
         )

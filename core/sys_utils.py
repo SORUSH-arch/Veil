@@ -35,7 +35,10 @@ class SecurityError(RuntimeError):
 def is_admin() -> bool:
     """Return True if the current process token has Administrator privileges."""
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.IsUserAnAdmin.argtypes = []
+        shell32.IsUserAnAdmin.restype = ctypes.c_bool
+        return bool(shell32.IsUserAnAdmin())
     except OSError:
         return False
 
@@ -43,6 +46,8 @@ def is_admin() -> bool:
 def get_system_directory() -> Path:
     """Resolve the true Windows System32 directory via GetSystemDirectoryW (never env vars)."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.GetSystemDirectoryW.restype = ctypes.c_uint32
     buf = ctypes.create_unicode_buffer(260)
     length = kernel32.GetSystemDirectoryW(buf, len(buf))
     if length == 0:
@@ -87,6 +92,8 @@ def run_system_cmd(
 def get_file_attributes(path: Path) -> int | None:
     """Return Win32 file attributes bitmask, or None if the path does not exist."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetFileAttributesW.restype = ctypes.c_uint32
     attrs = int(kernel32.GetFileAttributesW(str(path)))
     if attrs == INVALID_FILE_ATTRIBUTES:
         return None
@@ -96,6 +103,8 @@ def get_file_attributes(path: Path) -> int | None:
 def set_file_attributes(path: Path, attrs: int) -> bool:
     """Set Win32 file attributes and return True on success."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.SetFileAttributesW.restype = ctypes.c_bool
     return bool(kernel32.SetFileAttributesW(str(path), int(attrs)))
 
 

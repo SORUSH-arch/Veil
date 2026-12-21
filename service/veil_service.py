@@ -130,7 +130,21 @@ class VeilWindowsService:
         self.server = NamedPipeServer(self.backend)
         self._status_handle: int = 0
         self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        self._advapi32.RegisterServiceCtrlHandlerExW.argtypes = [
+            ctypes.c_wchar_p,
+            _HANDLER_EX_FUNC,
+            ctypes.c_void_p,
+        ]
         self._advapi32.RegisterServiceCtrlHandlerExW.restype = ctypes.c_void_p
+        self._advapi32.SetServiceStatus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_SERVICE_STATUS),
+        ]
+        self._advapi32.SetServiceStatus.restype = ctypes.c_bool
+        self._advapi32.StartServiceCtrlDispatcherW.argtypes = [
+            ctypes.POINTER(_SERVICE_TABLE_ENTRYW)
+        ]
+        self._advapi32.StartServiceCtrlDispatcherW.restype = ctypes.c_bool
         self._handler_cb = _HANDLER_EX_FUNC(self._ctrl_handler)
         self._main_cb = _SERVICE_MAIN_FUNC(self._service_main)
 

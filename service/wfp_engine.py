@@ -572,18 +572,58 @@ class _FWPM_FILTER0(ctypes.Structure):
 class Win32WFPDriver:
     """Real fwpuclnt.dll driver enforcing FWPM_SESSION_FLAG_DYNAMIC for crash-safe WFP sessions."""
 
-    _DWORD_FUNCS: tuple[str, ...] = (
-        "FwpmEngineOpen0",
-        "FwpmEngineClose0",
-        "FwpmTransactionBegin0",
-        "FwpmTransactionCommit0",
-        "FwpmTransactionAbort0",
-        "FwpmSubLayerAdd0",
-        "FwpmFilterAdd0",
-        "FwpmGetAppIdFromFileName0",
-        "FwpmSubLayerCreateEnumHandle0",
-        "FwpmSubLayerEnum0",
-        "FwpmSubLayerDestroyEnumHandle0",
+    _SIGNATURES: dict[str, tuple[list[Any], Any]] = {
+        "FwpmEngineOpen0": (
+            [
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(_FWPM_SESSION0),
+                ctypes.POINTER(ctypes.c_void_p),
+            ],
+            ctypes.c_uint32,
+        ),
+        "FwpmEngineClose0": ([ctypes.c_void_p], ctypes.c_uint32),
+        "FwpmTransactionBegin0": ([ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
+        "FwpmTransactionCommit0": ([ctypes.c_void_p], ctypes.c_uint32),
+        "FwpmTransactionAbort0": ([ctypes.c_void_p], ctypes.c_uint32),
+        "FwpmSubLayerAdd0": (
+            [ctypes.c_void_p, ctypes.POINTER(_FWPM_SUBLAYER0), ctypes.c_void_p],
+            ctypes.c_uint32,
+        ),
+        "FwpmFilterAdd0": (
+            [
+                ctypes.c_void_p,
+                ctypes.POINTER(_FWPM_FILTER0),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint64),
+            ],
+            ctypes.c_uint32,
+        ),
+        "FwpmGetAppIdFromFileName0": (
+            [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)],
+            ctypes.c_uint32,
+        ),
+        "FwpmSubLayerCreateEnumHandle0": (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+            ctypes.c_uint32,
+        ),
+        "FwpmSubLayerEnum0": (
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(_FWPM_SUBLAYER0))),
+                ctypes.POINTER(ctypes.c_uint32),
+            ],
+            ctypes.c_uint32,
+        ),
+        "FwpmSubLayerDestroyEnumHandle0": ([ctypes.c_void_p, ctypes.c_void_p], ctypes.c_uint32),
+        "FwpmFreeMemory0": ([ctypes.POINTER(ctypes.c_void_p)], None),
+    }
+
+    _DWORD_FUNCS: tuple[str, ...] = tuple(
+        name for name, (_args, res) in _SIGNATURES.items() if res is ctypes.c_uint32
     )
 
     def __init__(self, *, fwpuclnt: Any | None = None) -> None:
@@ -591,8 +631,10 @@ class Win32WFPDriver:
             fwpuclnt if fwpuclnt is not None else ctypes.WinDLL("fwpuclnt", use_last_error=True)
         )
         if isinstance(self._fwpuclnt, ctypes.CDLL):
-            for fn_name in self._DWORD_FUNCS:
-                getattr(self._fwpuclnt, fn_name).restype = ctypes.c_uint32
+            for fn_name, (argtypes, restype) in self._SIGNATURES.items():
+                fn = getattr(self._fwpuclnt, fn_name)
+                fn.argtypes = argtypes
+                fn.restype = restype
 
     def open_session(self, *, flags: int = FWPM_SESSION_FLAG_DYNAMIC) -> int:
         session = _FWPM_SESSION0()

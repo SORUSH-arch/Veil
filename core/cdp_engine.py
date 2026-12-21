@@ -380,9 +380,10 @@ class PipeCDPTransport:
                     os.close(fd)
         if self._proc_handle:
             with contextlib.suppress(OSError):
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(
-                    ctypes.c_void_p(self._proc_handle)
-                )
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_bool
+                kernel32.CloseHandle(ctypes.c_void_p(self._proc_handle))
             self._proc_handle = None
 
 
@@ -463,6 +464,30 @@ def launch_shielded_chrome_pipe(
     cmdline = subprocess.list2cmdline(args)
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreatePipe.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        ctypes.c_uint32,
+    ]
+    kernel32.CreatePipe.restype = ctypes.c_bool
+    kernel32.SetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.SetHandleInformation.restype = ctypes.c_bool
+    kernel32.CreateProcessW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_bool,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = ctypes.c_bool
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
     sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, 1)
     handle_flag_inherit = 0x00000001
 

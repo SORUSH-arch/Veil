@@ -79,9 +79,47 @@ class NamedPipeServer:
                 "error_type": type(exc).__name__,
             }
 
+    @staticmethod
+    def _bind_kernel32_pipe(kernel32: Any) -> None:
+        kernel32.CreateNamedPipeW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateNamedPipeW.restype = ctypes.c_void_p
+        kernel32.ConnectNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.ConnectNamedPipe.restype = ctypes.c_bool
+        kernel32.DisconnectNamedPipe.argtypes = [ctypes.c_void_p]
+        kernel32.DisconnectNamedPipe.restype = ctypes.c_bool
+        kernel32.ReadFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        kernel32.ReadFile.restype = ctypes.c_bool
+        kernel32.WriteFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        ]
+        kernel32.WriteFile.restype = ctypes.c_bool
+        kernel32.FlushFileBuffers.argtypes = [ctypes.c_void_p]
+        kernel32.FlushFileBuffers.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+
     def _create_pipe_instance(self, kernel32: Any, sa: Any) -> int:
         if isinstance(kernel32, ctypes.CDLL):
-            kernel32.CreateNamedPipeW.restype = ctypes.c_void_p
+            self._bind_kernel32_pipe(kernel32)
         open_mode = PIPE_ACCESS_DUPLEX
         if not self._first_instance_created:
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -193,7 +231,18 @@ class NamedPipeServer:
         """Signal the server loop to stop and wake a blocked ConnectNamedPipe."""
         self._stop_event.set()
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
         kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
         with contextlib.suppress(OSError):
             h = kernel32.CreateFileW(
                 ctypes.c_wchar_p(self.pipe_name),

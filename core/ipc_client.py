@@ -31,7 +31,36 @@ class ServiceRPCError(RuntimeError):
 
 def _win32_pipe_exchange(pipe_name: str, payload: bytes, timeout_ms: int) -> bytes:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.WaitNamedPipeW.restype = ctypes.c_bool
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
     kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.WriteFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = ctypes.c_bool
+    kernel32.ReadFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = ctypes.c_bool
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
     if not kernel32.WaitNamedPipeW(ctypes.c_wchar_p(pipe_name), ctypes.c_uint32(timeout_ms)):
         err = ctypes.get_last_error()
         raise ServiceUnavailableError(
@@ -219,6 +248,8 @@ def is_service_available(pipe_name: str = PIPE_NAME, timeout_ms: int = 500) -> b
     """Return True if VeilService Named Pipe is listening."""
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+        kernel32.WaitNamedPipeW.restype = ctypes.c_bool
         return bool(
             kernel32.WaitNamedPipeW(ctypes.c_wchar_p(pipe_name), ctypes.c_uint32(timeout_ms))
         )

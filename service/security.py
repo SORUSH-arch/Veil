@@ -41,7 +41,16 @@ class SECURITY_ATTRIBUTES(ctypes.Structure):
 def sddl_security_attributes(sddl: str) -> Iterator[SECURITY_ATTRIBUTES]:
     """Convert an SDDL string to a Win32 SECURITY_ATTRIBUTES and LocalFree it on exit."""
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_bool
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
     sd_ptr = ctypes.c_void_p()
     ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         ctypes.c_wchar_p(sddl),
@@ -62,7 +71,33 @@ def apply_protected_dacl(path: Path, sddl: str = PROGRAMDATA_DIR_SDDL) -> None:
     """Apply a protected SDDL DACL (SYSTEM + Administrators only) to a directory or file."""
     path.mkdir(parents=True, exist_ok=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_bool
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_bool
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
 
     sd_ptr = ctypes.c_void_p()
     ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -103,6 +138,11 @@ def apply_protected_dacl(path: Path, sddl: str = PROGRAMDATA_DIR_SDDL) -> None:
 
 def _win32_get_pipe_client_pid(pipe_handle: int) -> int:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetNamedPipeClientProcessId.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    kernel32.GetNamedPipeClientProcessId.restype = ctypes.c_bool
     pid = ctypes.c_uint32(0)
     if not kernel32.GetNamedPipeClientProcessId(ctypes.c_void_p(pipe_handle), ctypes.byref(pid)):
         raise OSError(ctypes.get_last_error(), "GetNamedPipeClientProcessId failed")
@@ -111,6 +151,8 @@ def _win32_get_pipe_client_pid(pipe_handle: int) -> int:
 
 def _win32_pid_to_session(pid: int) -> int:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.ProcessIdToSessionId.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    kernel32.ProcessIdToSessionId.restype = ctypes.c_bool
     sess = ctypes.c_uint32(0)
     if not kernel32.ProcessIdToSessionId(ctypes.c_uint32(pid), ctypes.byref(sess)):
         raise OSError(ctypes.get_last_error(), "ProcessIdToSessionId failed")
@@ -119,6 +161,7 @@ def _win32_pid_to_session(pid: int) -> int:
 
 def _win32_active_console_session() -> int:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WTSGetActiveConsoleSessionId.argtypes = []
     kernel32.WTSGetActiveConsoleSessionId.restype = ctypes.c_uint32
     return int(kernel32.WTSGetActiveConsoleSessionId())
 

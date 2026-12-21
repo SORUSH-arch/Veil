@@ -48,6 +48,11 @@ def get_active_default_adapter_key() -> str:
     """Return active default-route interface index key via iphlpapi!GetBestInterfaceEx."""
     try:
         iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlpapi.GetBestInterfaceEx.argtypes = [
+            ctypes.POINTER(_SOCKADDR_IN),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        iphlpapi.GetBestInterfaceEx.restype = ctypes.c_uint32
         addr = _SOCKADDR_IN()
         addr.sin_family = AF_INET
         addr.sin_port = 0
@@ -113,6 +118,22 @@ class HybridNetworkMonitor:
     def _register_os_hooks(self) -> None:
         try:
             iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+            iphlpapi.NotifyRouteChange2.argtypes = [
+                ctypes.c_uint16,
+                _ROUTE_CB,
+                ctypes.c_void_p,
+                ctypes.c_bool,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            iphlpapi.NotifyRouteChange2.restype = ctypes.c_uint32
+            iphlpapi.NotifyUnicastIpAddressChange.argtypes = [
+                ctypes.c_uint16,
+                _ROUTE_CB,
+                ctypes.c_void_p,
+                ctypes.c_bool,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            iphlpapi.NotifyUnicastIpAddressChange.restype = ctypes.c_uint32
             route_cb = _ROUTE_CB(lambda _ctx, _row, _nt: self.notify_route_event("route_change"))
             addr_cb = _ROUTE_CB(lambda _ctx, _row, _nt: self.notify_route_event("address_change"))
             self._callbacks_pinned.extend([route_cb, addr_cb])
@@ -127,6 +148,12 @@ class HybridNetworkMonitor:
 
         try:
             powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+            powrprof.PowerRegisterSuspendResumeNotification.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(_DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            powrprof.PowerRegisterSuspendResumeNotification.restype = ctypes.c_uint32
 
             def _on_power(_ctx: int | None, pbt_type: int, _setting: int | None) -> int:
                 if pbt_type in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
@@ -155,9 +182,28 @@ class HybridNetworkMonitor:
 
     def _watch_proxy_registry(self) -> None:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.c_bool,
+            ctypes.c_wchar_p,
+        ]
         kernel32.CreateEventW.restype = ctypes.c_void_p
+        kernel32.ResetEvent.argtypes = [ctypes.c_void_p]
+        kernel32.ResetEvent.restype = ctypes.c_bool
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.RegNotifyChangeKeyValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_bool,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_bool,
+        ]
+        advapi32.RegNotifyChangeKeyValue.restype = ctypes.c_int32
         h_event = kernel32.CreateEventW(None, True, False, None)
         if not h_event:
             return
@@ -279,6 +325,8 @@ class HybridNetworkMonitor:
         if self._enable_os_hooks:
             with contextlib.suppress(OSError, AttributeError):
                 iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+                iphlpapi.CancelMibChangeNotify2.argtypes = [ctypes.c_void_p]
+                iphlpapi.CancelMibChangeNotify2.restype = ctypes.c_uint32
                 if self._route_handle.value:
                     iphlpapi.CancelMibChangeNotify2(self._route_handle)
                     self._route_handle = ctypes.c_void_p()
@@ -287,6 +335,8 @@ class HybridNetworkMonitor:
                     self._addr_handle = ctypes.c_void_p()
             with contextlib.suppress(OSError, AttributeError):
                 powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+                powrprof.PowerUnregisterSuspendResumeNotification.argtypes = [ctypes.c_void_p]
+                powrprof.PowerUnregisterSuspendResumeNotification.restype = ctypes.c_uint32
                 if self._power_handle.value:
                     powrprof.PowerUnregisterSuspendResumeNotification(self._power_handle)
                     self._power_handle = ctypes.c_void_p()

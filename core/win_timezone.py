@@ -165,6 +165,10 @@ def list_valid_windows_tz_ids() -> set[str]:
 def _get_windows_tz_win32() -> str | None:
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetDynamicTimeZoneInformation.argtypes = [
+            ctypes.POINTER(_DYNAMIC_TIME_ZONE_INFORMATION)
+        ]
+        kernel32.GetDynamicTimeZoneInformation.restype = ctypes.c_uint32
         dtzi = _DYNAMIC_TIME_ZONE_INFORMATION()
         res = int(kernel32.GetDynamicTimeZoneInformation(ctypes.byref(dtzi)))
         if res != TIME_ZONE_ID_INVALID and dtzi.TimeZoneKeyName:
