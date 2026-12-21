@@ -39,6 +39,8 @@ def _find_iscc() -> Path | None:
     if which:
         return Path(which)
     for candidate in (
+        Path(r"C:\Program Files\Inno Setup 7\ISCC.exe"),
+        Path(r"C:\Program Files (x86)\Inno Setup 7\ISCC.exe"),
         Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
         Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
     ):
