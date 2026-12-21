@@ -63,71 +63,71 @@ def _render_tray_pixmap(key: str, *, size: int, monochrome_mask: bool) -> QPixma
     outline_color = color if monochrome_mask else color.darker(130)
 
     if key == "protected":
-        # Solid shield + checkmark.
+        # Solid full-bleed shield + checkmark.
         shield = QPolygonF(
             [
-                QPointF(size * 0.50, size * 0.08),
-                QPointF(size * 0.88, size * 0.22),
-                QPointF(size * 0.82, size * 0.62),
-                QPointF(size * 0.50, size * 0.92),
-                QPointF(size * 0.18, size * 0.62),
-                QPointF(size * 0.12, size * 0.22),
+                QPointF(size * 0.50, size * 0.03),
+                QPointF(size * 0.94, size * 0.18),
+                QPointF(size * 0.87, size * 0.65),
+                QPointF(size * 0.50, size * 0.97),
+                QPointF(size * 0.13, size * 0.65),
+                QPointF(size * 0.06, size * 0.18),
             ]
         )
         p.setBrush(color)
         p.setPen(QPen(outline_color, outline_width))
         p.drawPolygon(shield)
-        _begin_inner_glyph(Qt.GlobalColor.white, 2.6)
-        p.drawLine(QPointF(size * 0.32, size * 0.50), QPointF(size * 0.46, size * 0.64))
-        p.drawLine(QPointF(size * 0.46, size * 0.64), QPointF(size * 0.70, size * 0.36))
+        _begin_inner_glyph(Qt.GlobalColor.white, 2.8)
+        p.drawLine(QPointF(size * 0.29, size * 0.51), QPointF(size * 0.45, size * 0.67))
+        p.drawLine(QPointF(size * 0.45, size * 0.67), QPointF(size * 0.73, size * 0.34))
 
     elif key == "partial":
         # Warning triangle + exclamation mark.
         tri = QPolygonF(
             [
-                QPointF(size * 0.50, size * 0.10),
-                QPointF(size * 0.90, size * 0.86),
-                QPointF(size * 0.10, size * 0.86),
+                QPointF(size * 0.50, size * 0.04),
+                QPointF(size * 0.96, size * 0.92),
+                QPointF(size * 0.04, size * 0.92),
             ]
         )
         p.setBrush(color)
         p.setPen(QPen(outline_color, outline_width))
         p.drawPolygon(tri)
-        _begin_inner_glyph(Qt.GlobalColor.black, 2.4)
-        p.drawLine(QPointF(size * 0.50, size * 0.34), QPointF(size * 0.50, size * 0.60))
-        p.drawPoint(QPointF(size * 0.50, size * 0.74))
+        _begin_inner_glyph(Qt.GlobalColor.black, 2.6)
+        p.drawLine(QPointF(size * 0.50, size * 0.31), QPointF(size * 0.50, size * 0.62))
+        p.drawPoint(QPointF(size * 0.50, size * 0.78))
 
     elif key == "paused":
         # Circle + pause bars.
         p.setBrush(color)
         p.setPen(QPen(outline_color, outline_width))
-        p.drawEllipse(QRectF(size * 0.10, size * 0.10, size * 0.80, size * 0.80))
-        _begin_inner_glyph(Qt.GlobalColor.white, 2.8)
-        p.drawLine(QPointF(size * 0.40, size * 0.34), QPointF(size * 0.40, size * 0.66))
-        p.drawLine(QPointF(size * 0.60, size * 0.34), QPointF(size * 0.60, size * 0.66))
+        p.drawEllipse(QRectF(size * 0.04, size * 0.04, size * 0.92, size * 0.92))
+        _begin_inner_glyph(Qt.GlobalColor.white, 3.0)
+        p.drawLine(QPointF(size * 0.39, size * 0.31), QPointF(size * 0.39, size * 0.69))
+        p.drawLine(QPointF(size * 0.61, size * 0.31), QPointF(size * 0.61, size * 0.69))
 
     elif key == "offline":
         # Circle with diagonal slash.
         p.setBrush(color)
         p.setPen(QPen(outline_color, outline_width))
-        p.drawEllipse(QRectF(size * 0.10, size * 0.10, size * 0.80, size * 0.80))
-        _begin_inner_glyph(Qt.GlobalColor.white, 2.6)
-        p.drawLine(QPointF(size * 0.30, size * 0.30), QPointF(size * 0.70, size * 0.70))
+        p.drawEllipse(QRectF(size * 0.04, size * 0.04, size * 0.92, size * 0.92))
+        _begin_inner_glyph(Qt.GlobalColor.white, 2.8)
+        p.drawLine(QPointF(size * 0.27, size * 0.27), QPointF(size * 0.73, size * 0.73))
 
     else:
         # Hollow neutral shield (unprotected).
         shield = QPolygonF(
             [
-                QPointF(size * 0.50, size * 0.10),
-                QPointF(size * 0.86, size * 0.24),
-                QPointF(size * 0.80, size * 0.62),
-                QPointF(size * 0.50, size * 0.90),
-                QPointF(size * 0.20, size * 0.62),
-                QPointF(size * 0.14, size * 0.24),
+                QPointF(size * 0.50, size * 0.04),
+                QPointF(size * 0.92, size * 0.20),
+                QPointF(size * 0.85, size * 0.64),
+                QPointF(size * 0.50, size * 0.96),
+                QPointF(size * 0.15, size * 0.64),
+                QPointF(size * 0.08, size * 0.20),
             ]
         )
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(color, 2.5 * scale))
+        p.setPen(QPen(color, 2.6 * scale))
         p.drawPolygon(shield)
 
     p.end()

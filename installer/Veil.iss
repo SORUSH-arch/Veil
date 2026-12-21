@@ -27,20 +27,21 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Start Veil Tray automatically at Windows logon (unprivileged)"; GroupDescription: "Startup:"
 
 [Files]
 Source: "..\dist\Veil\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\{#MyAppTrayExe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\{#MyAppTrayExe}"; Tasks: desktopicon
 
 [Registry]
 ; Unprivileged per-user startup entry (never /RL HIGHEST scheduled task)
@@ -57,6 +58,8 @@ Filename: "{sys}\sc.exe"; Parameters: "create {#MyServiceName} binPath= ""\""{ap
 Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""Veil v2 privileged privacy control service (WFP Kill Switch, Timezone, Hosts, Browser Policies)"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/15000//0"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated; StatusMsg: "Starting Veil Privacy Service..."
+; Force Windows Explorer icon cache refresh so updated 100% full-bleed icon appears immediately
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
 ; Launch unprivileged Tray UI post-install
 Filename: "{app}\{#MyAppTrayExe}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 

@@ -29,12 +29,16 @@ mkdir -p %{buildroot}/opt/veil
 mkdir -p %{buildroot}%{_unitdir}
 mkdir -p %{buildroot}%{_datadir}/applications
 mkdir -p %{buildroot}%{_datadir}/pixmaps
+mkdir -p %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
 cp -a %{_sourcedir}/VeilLinux/. %{buildroot}/opt/veil/
 chmod -R go-w,a+rX %{buildroot}/opt/veil
 chmod 0755 %{buildroot}/opt/veil/veil-tray %{buildroot}/opt/veil/veil-daemon
 install -m 0644 %{_sourcedir}/veil-daemon.service %{buildroot}%{_unitdir}/veil-daemon.service
 install -m 0644 %{_sourcedir}/veil-tray.desktop %{buildroot}%{_datadir}/applications/veil-tray.desktop
-if [ -f %{_sourcedir}/veil.ico ]; then
+if [ -f %{_sourcedir}/veil.png ]; then
+    install -m 0644 %{_sourcedir}/veil.png %{buildroot}%{_datadir}/pixmaps/veil.png
+    install -m 0644 %{_sourcedir}/veil.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/veil.png
+elif [ -f %{_sourcedir}/veil.ico ]; then
     install -m 0644 %{_sourcedir}/veil.ico %{buildroot}%{_datadir}/pixmaps/veil.ico
 fi
 
@@ -43,7 +47,8 @@ fi
 /opt/veil
 %{_unitdir}/veil-daemon.service
 %{_datadir}/applications/veil-tray.desktop
-%{_datadir}/pixmaps/veil.ico
+%{_datadir}/pixmaps/veil.*
+%{_datadir}/icons/hicolor/256x256/apps/veil.png
 
 %post
 if [ -L /var/lib/veil ]; then
