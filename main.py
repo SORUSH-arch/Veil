@@ -26,7 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         apply_platform_theme(app, platform=session_adapter.capabilities.os_name)
         app.setQuitOnLastWindowClosed(False)
 
-        ico_path = resource_path("assets/veil.ico")
+        icon_rel = "assets/veil.ico" if sys.platform == "win32" else "assets/veil.png"
+        ico_path = resource_path(icon_rel)
+        if not ico_path.exists():
+            ico_path = resource_path("assets/veil.ico")
         app_icon = QIcon(str(ico_path)) if ico_path.exists() else QIcon()
         if app_icon.isNull():
             app_icon = make_tray_state_icon("protected", size=64)

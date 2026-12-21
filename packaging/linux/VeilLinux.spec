@@ -79,6 +79,7 @@ DAEMON_EXCLUDES = COMMON_EXCLUDES + QT_EXCLUDES + [
 
 shared_datas = [
     (str(REPO_ROOT / "assets" / "veil.ico"), "assets"),
+    (str(REPO_ROOT / "assets" / "veil.png"), "assets"),
     (str(REPO_ROOT / "assets" / "windows_zones.json"), "assets"),
     (str(REPO_ROOT / "assets" / "check_mark.png"), "assets"),
     (str(REPO_ROOT / "assets" / "check_mark_dark.png"), "assets"),

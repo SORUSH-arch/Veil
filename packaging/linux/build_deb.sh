@@ -26,6 +26,7 @@ mkdir -p "$STAGE_DIR/opt/veil"
 mkdir -p "$STAGE_DIR/usr/lib/systemd/system"
 mkdir -p "$STAGE_DIR/usr/share/applications"
 mkdir -p "$STAGE_DIR/usr/share/pixmaps"
+mkdir -p "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps"
 
 cp -a "$DIST_BUNDLE/." "$STAGE_DIR/opt/veil/"
 chmod -R go-w,a+rX "$STAGE_DIR/opt/veil"
@@ -35,7 +36,11 @@ install -m 0644 "$SCRIPT_DIR/veil-daemon.service" \
     "$STAGE_DIR/usr/lib/systemd/system/veil-daemon.service"
 install -m 0644 "$SCRIPT_DIR/veil-tray.desktop" \
     "$STAGE_DIR/usr/share/applications/veil-tray.desktop"
-if [ -f "$REPO_ROOT/assets/veil.ico" ]; then
+if [ -f "$REPO_ROOT/assets/veil.png" ]; then
+    install -m 0644 "$REPO_ROOT/assets/veil.png" "$STAGE_DIR/usr/share/pixmaps/veil.png"
+    install -m 0644 "$REPO_ROOT/assets/veil.png" \
+        "$STAGE_DIR/usr/share/icons/hicolor/256x256/apps/veil.png"
+elif [ -f "$REPO_ROOT/assets/veil.ico" ]; then
     install -m 0644 "$REPO_ROOT/assets/veil.ico" "$STAGE_DIR/usr/share/pixmaps/veil.ico"
 fi
 install -m 0755 "$SCRIPT_DIR/debian/postinst" "$STAGE_DIR/DEBIAN/postinst"
