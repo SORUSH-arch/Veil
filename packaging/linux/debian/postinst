@@ -13,8 +13,8 @@ if [ "$1" = "configure" ]; then
         systemctl daemon-reload || true
         if [ -z "${2:-}" ]; then
             systemctl enable --now veil-daemon.service || true
-        else
-            systemctl try-restart veil-daemon.service || true
+        elif systemctl is-enabled --quiet veil-daemon.service 2>/dev/null; then
+            systemctl restart veil-daemon.service || true
         fi
     fi
 fi
