@@ -7,11 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from core.cdp_engine import PipeCDPTransport
-from core.electron_common import ElectronAppInstance
-from core.net_events_base import BaseNetworkMonitor
+if TYPE_CHECKING:
+    from core.cdp_engine import PipeCDPTransport
+    from core.electron_common import ElectronAppInstance
+    from core.net_events_base import BaseNetworkMonitor
 
 
 @dataclass(frozen=True)

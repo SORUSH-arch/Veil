@@ -1,0 +1,9 @@
+# Enforce LF line endings for POSIX packaging scripts, units, plists, and CI
+*.sh text eol=lf
+*.service text eol=lf
+*.desktop text eol=lf
+*.plist text eol=lf
+packaging/linux/debian/* text eol=lf
+packaging/linux/veil.spec text eol=lf
+packaging/macos/scripts/* text eol=lf
+.github/workflows/*.yml text eol=lf

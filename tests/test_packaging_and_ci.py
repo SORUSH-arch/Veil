@@ -50,6 +50,31 @@ def test_daemon_check_imports_flag_works_for_linux_and_macos() -> None:
     assert daemon_main.main(["--check-imports"], platform="darwin") == 0
 
 
+def test_daemon_imports_do_not_require_httpx_or_websockets() -> None:
+    """Ensure frozen veil-daemon (which excludes httpx/websockets/PySide6) imports cleanly."""
+    import importlib
+    import sys
+
+    blocked = ("httpx", "websockets", "PySide6")
+    saved: dict[str, object] = {}
+    for mod in list(sys.modules):
+        if mod in blocked or mod.startswith(
+            ("core.platform_protocol", "backends.linux", "backends.macos", "service.daemon_main")
+        ):
+            saved[mod] = sys.modules.pop(mod)
+    try:
+        for mod in blocked:
+            sys.modules[mod] = None  # type: ignore[assignment]
+        dm = importlib.import_module("service.daemon_main")
+        assert dm.main(["--check-imports"], platform="linux") == 0
+        assert dm.main(["--check-imports"], platform="darwin") == 0
+    finally:
+        for mod in blocked:
+            sys.modules.pop(mod, None)
+        for mod, obj in saved.items():
+            sys.modules[mod] = obj  # type: ignore[assignment]
+
+
 def test_validators_reject_broken_plists_and_unsafe_uninstallers(tmp_path: Path) -> None:
     # 1. Bad Umask=63 (octal 077) in LaunchDaemon plist must be rejected.
     mac_dir = tmp_path / "packaging" / "macos"
