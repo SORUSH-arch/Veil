@@ -1,9 +1,10 @@
-"""Native Windows 11 Qt 6.12 theming: Light/Dark mode, DWM chrome, accent color, pt typography."""
+"""Cross-OS native Qt theming: Light/Dark mode, OS fonts, DWM chrome on Windows, pt typography."""
 
 from __future__ import annotations
 
 import ctypes
 import os
+import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
@@ -14,6 +15,25 @@ from core.paths import resource_path
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
+
+
+def _normalize_platform_name(platform: str | None = None) -> str:
+    plat = (platform or sys.platform).lower()
+    if plat.startswith("win"):
+        return "windows"
+    if plat in ("darwin", "macos"):
+        return "macos"
+    return "linux"
+
+
+def _platform_font_family(platform: str | None = None) -> str:
+    """Return an OS-native UI font stack for Windows, macOS, or Linux."""
+    os_name = _normalize_platform_name(platform)
+    if os_name == "windows":
+        return "'Segoe UI Variable', 'Segoe UI', sans-serif"
+    if os_name == "macos":
+        return "'-apple-system', '.AppleSystemUIFont', 'SF Pro Text', 'Helvetica Neue', sans-serif"
+    return "'Inter', 'Cantarell', 'Noto Sans', 'Ubuntu', sans-serif"
 
 
 def _accent_foreground_hex(accent_hex: str) -> tuple[str, str]:
@@ -41,14 +61,19 @@ def is_dark_color_scheme() -> bool:
 
 
 def get_system_accent_hex(app: QApplication) -> str:
-    """Read Windows system accent color from Qt palette highlight role."""
+    """Read OS system accent color from Qt palette highlight role."""
     color = app.palette().color(QPalette.ColorRole.Highlight)
     if color.isValid():
         return color.name()
     return "#2563eb"
 
 
-def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
+def build_adaptive_stylesheet(
+    *,
+    dark: bool,
+    accent: str,
+    platform: str | None = None,
+) -> str:
     """Build accessible Light/Dark QSS using pt font units (125%-150% DPI safe) and focus rings."""
     if dark:
         bg = "#13171d"
@@ -69,6 +94,7 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
         muted = "#4b5563"
         btn_hover = "#e5e7eb"
 
+    font_family = _platform_font_family(platform)
     accent_fg, check_rel = _accent_foreground_hex(accent)
     check_path = resource_path(check_rel)
     check_url_rule = f'image: url("{check_path.as_posix()}");' if check_path.is_file() else ""
@@ -81,7 +107,7 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
 
     return (
         f"QWidget {{ background-color: {bg}; color: {text}; "
-        "font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 9.5pt; }"
+        f"font-family: {font_family}; font-size: 9.5pt; }}"
         "QLabel, QCheckBox { background: transparent; }"
         f"QLabel#presetBadge {{ color: {muted}; border: 1px solid {border}; border-radius: 4px; "
         f"background-color: {surface_alt}; padding: 2px 8px; font-weight: 600; }}"
@@ -135,46 +161,63 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
     )
 
 
-def apply_windows11_theme(app: QApplication) -> str:
-    """Apply Qt 6.12 native windows11 style (if available) plus adaptive Light/Dark QSS."""
+def apply_platform_theme(app: QApplication, *, platform: str | None = None) -> str:
+    """Apply the native Qt style for Windows, macOS, or Linux plus adaptive Light/Dark QSS."""
+    os_name = _normalize_platform_name(platform)
     available = QStyleFactory.keys()
-    chosen = "windows11" if "windows11" in available else "Fusion"
-    app.setStyle(chosen)
+    if os_name == "windows":
+        win_match = next((k for k in available if k.lower() == "windows11"), None)
+        chosen = win_match if win_match is not None else "Fusion"
+    elif os_name == "macos":
+        mac_match = next((k for k in available if k.lower() == "macos"), None)
+        chosen = mac_match if mac_match is not None else "Fusion"
+    else:
+        chosen = "Fusion"
+
+    current_style = app.style()
+    if current_style is None or current_style.name().lower() != chosen.lower():
+        app.setStyle(chosen)
     dark = is_dark_color_scheme()
     accent = get_system_accent_hex(app)
-    app.setStyleSheet(build_adaptive_stylesheet(dark=dark, accent=accent))
+    app.setStyleSheet(build_adaptive_stylesheet(dark=dark, accent=accent, platform=os_name))
     return chosen
+
+
+def apply_windows11_theme(app: QApplication) -> str:
+    """Backward-compatible alias delegating to apply_platform_theme."""
+    return apply_platform_theme(app)
 
 
 def sync_dwm_window_chrome(widget: QWidget, *, dark: bool) -> None:
     """Synchronize Win32 DWM immersive dark titlebar and Windows 11 rounded corners."""
     if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
         return
-    try:
-        hwnd = int(widget.winId())
-        if not hwnd:
-            return
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-        dwmapi.DwmSetWindowAttribute.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_int32
-        dark_flag = ctypes.c_int(1 if dark else 0)
-        dwmapi.DwmSetWindowAttribute(
-            ctypes.c_void_p(hwnd),
-            ctypes.c_uint32(DWMWA_USE_IMMERSIVE_DARK_MODE),
-            ctypes.byref(dark_flag),
-            ctypes.sizeof(dark_flag),
-        )
-        corner_pref = ctypes.c_int(DWMWCP_ROUND)
-        dwmapi.DwmSetWindowAttribute(
-            ctypes.c_void_p(hwnd),
-            ctypes.c_uint32(DWMWA_WINDOW_CORNER_PREFERENCE),
-            ctypes.byref(corner_pref),
-            ctypes.sizeof(corner_pref),
-        )
-    except (OSError, AttributeError, ValueError):
-        pass
+    if sys.platform == "win32":
+        try:
+            hwnd = int(widget.winId())
+            if not hwnd:
+                return
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_int32
+            dark_flag = ctypes.c_int(1 if dark else 0)
+            dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint32(DWMWA_USE_IMMERSIVE_DARK_MODE),
+                ctypes.byref(dark_flag),
+                ctypes.sizeof(dark_flag),
+            )
+            corner_pref = ctypes.c_int(DWMWCP_ROUND)
+            dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint32(DWMWA_WINDOW_CORNER_PREFERENCE),
+                ctypes.byref(corner_pref),
+                ctypes.sizeof(corner_pref),
+            )
+        except (OSError, AttributeError, ValueError):
+            pass

@@ -1,7 +1,8 @@
-"""Native Windows 11 VeilMainWindow: presets, scope clarity, tray-first UX, diagnostics, a11y."""
+"""Cross-OS VeilMainWindow: capability-driven UI, Tray/Menu Bar, presets, diagnostics, a11y."""
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -28,38 +29,29 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.backend import PrivilegedBackend
-from core.cdp_engine import CDPEngine, country_to_locale, launch_shielded_chrome_pipe
+from backends import create_platform_backend, create_user_session_adapter
+from core.cdp_engine import CDPEngine, country_to_locale
 from core.config_store import ConfigStore, UserConfig
 from core.diagnostics import DiagnosticsReport, run_leak_self_test
-from core.electron_apps import (
-    ElectronAppInstance,
-    find_stale_electron_apps,
-    soft_restart_electron_app,
-)
+from core.electron_common import ElectronAppInstance
 from core.executor import TaskExecutor
 from core.ip_detector import ExitInfo, ExitIPDetector
-from core.ipc_client import create_backend
-from core.net_events import HybridNetworkMonitor, get_active_default_adapter_key
 from core.paths import get_user_config_file
-from core.sys_utils import is_admin
+from core.platform_protocol import (
+    PlatformCapabilities,
+    UserSessionAdapter,
+    capabilities_for_platform,
+)
+from core.tz_data import (
+    effective_utc_offset_minutes,
+    iana_to_windows_tz,
+    is_valid_iana_tz,
+    windows_tz_to_sample_iana,
+)
 from core.updater import APP_VERSION
-from core.user_startup import (
-    disable_user_startup,
-    enable_user_startup,
-    is_user_startup_enabled,
-)
-from core.win_location import audit_user_location_state
-from core.win_proxy import (
-    enable_system_proxy,
-    get_system_proxy_status,
-    restore_system_proxy,
-    wininet_to_url_proxy,
-)
-from core.win_timezone import get_current_windows_tz, iana_to_windows_tz
 from ui.activity_log import ActivityLogPanel
 from ui.icons import make_tray_state_icon
-from ui.theme import apply_windows11_theme, is_dark_color_scheme, sync_dwm_window_chrome
+from ui.theme import apply_platform_theme, is_dark_color_scheme
 from ui.widgets import (
     DiagnosticsDialog,
     ErrorBanner,
@@ -72,9 +64,12 @@ from ui.widgets import (
 
 logger = logging.getLogger(__name__)
 
+_TRAY_RETRY_INTERVAL_MS = 2000
+_TRAY_RETRY_MAX_ATTEMPTS = 5
+
 
 class LookupWorker(QThread):
-    succeeded = Signal(object, object)
+    succeeded = Signal(object, object, object)
     failed = Signal(str)
 
     def __init__(
@@ -82,19 +77,33 @@ class LookupWorker(QThread):
         detector: ExitIPDetector,
         proxy: str | None,
         force: bool,
+        *,
+        get_adapter_key: Callable[[], str],
+        get_active_tz: Callable[[], str],
+        os_name: str,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.detector = detector
         self.proxy = proxy
         self.force = force
+        self._get_adapter_key = get_adapter_key
+        self._get_active_tz = get_active_tz
+        self._os_name = os_name
 
     def run(self) -> None:
         try:
-            adapter_key = get_active_default_adapter_key()
+            adapter_key = self._get_adapter_key()
             info = self.detector.detect(proxy=self.proxy, adapter_key=adapter_key, force=self.force)
-            win_tz = iana_to_windows_tz(info.iana_tz, info.country_code)
-            self.succeeded.emit(info, win_tz)
+            if self._os_name == "windows":
+                target_tz = iana_to_windows_tz(info.iana_tz, info.country_code)
+            else:
+                target_tz = info.iana_tz
+            try:
+                os_tz: str | None = self._get_active_tz()
+            except Exception:
+                os_tz = None
+            self.succeeded.emit(info, target_tz, os_tz)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -122,13 +131,15 @@ class _OpBridge(QWidget):
 
 
 class VeilMainWindow(QWidget):
-    """Main responsive Windows 11 Veil interface with Tray-first interaction model."""
+    """Main responsive cross-OS Veil interface with Tray / Menu Bar interaction model."""
 
     def __init__(
         self,
         app_icon: QIcon | None = None,
         *,
-        backend: PrivilegedBackend | None = None,
+        backend: Any | None = None,
+        session_adapter: UserSessionAdapter | None = None,
+        capabilities: PlatformCapabilities | None = None,
         config_store: ConfigStore | None = None,
         enable_os_hooks: bool = True,
         auto_refresh_on_init: bool = True,
@@ -142,10 +153,28 @@ class VeilMainWindow(QWidget):
         self.resize(660, 780)
 
         if backend is not None:
-            self.backend: PrivilegedBackend = backend
+            self.backend: Any = backend
             self.backend_mode = "injected"
         else:
-            self.backend, self.backend_mode = create_backend(prefer_service=True)
+            self.backend, self.backend_mode = create_platform_backend(prefer_service=True)
+
+        self.session_adapter: UserSessionAdapter = (
+            session_adapter if session_adapter is not None else create_user_session_adapter()
+        )
+        backend_caps = getattr(self.backend, "capabilities", None)
+        if capabilities is not None:
+            self.capabilities: PlatformCapabilities = capabilities
+        elif isinstance(backend_caps, PlatformCapabilities):
+            self.capabilities = backend_caps
+        elif isinstance(getattr(self.session_adapter, "capabilities", None), PlatformCapabilities):
+            self.capabilities = self.session_adapter.capabilities
+        else:
+            self.capabilities = capabilities_for_platform()
+
+        self._use_monochrome_tray = self.capabilities.os_name == "macos"
+        self._tray_available = bool(QSystemTrayIcon.isSystemTrayAvailable())
+        self._tray_retry_count = 0
+        self._tray_retry_timer: QTimer | None = None
 
         self.config_store = (
             config_store if config_store is not None else ConfigStore(get_user_config_file())
@@ -174,14 +203,15 @@ class VeilMainWindow(QWidget):
         self._pause_warned_60s = False
         self._last_shield_state = "unprotected"
         self._shutting_down = False
+        self._cleaned_up = False
         self._first_minimize_notified = False
 
         self._build_ui()
         self._build_tray()
         self._apply_config_to_ui()
-        sync_dwm_window_chrome(self, dark=is_dark_color_scheme())
+        self.session_adapter.sync_window_chrome(self, dark=is_dark_color_scheme())
 
-        self.net_monitor = HybridNetworkMonitor(
+        self.net_monitor = self.session_adapter.create_network_monitor(
             lambda _reason: QTimer.singleShot(0, lambda: self.refresh_exit(force=True)),
             proxy_mode=self.config.use_lookup_proxy,
             enable_os_hooks=enable_os_hooks,
@@ -222,8 +252,10 @@ class VeilMainWindow(QWidget):
 
         self.preset_badge_lbl = plain_label("Standard", parent=self)
         self.preset_badge_lbl.setObjectName("presetBadge")
+        priv_label = "Admin" if self.capabilities.os_name == "windows" else "Root"
         self.mode_lbl = plain_label(
-            f"Backend: {self.backend_mode} | Admin: {'YES' if is_admin() else 'NO'}",
+            f"Backend: {self.backend_mode} | {priv_label}: "
+            f"{'YES' if self.session_adapter.is_elevated() else 'NO'}",
             parent=self,
         )
         preset_row.addWidget(preset_lbl)
@@ -266,7 +298,7 @@ class VeilMainWindow(QWidget):
         self.restart_bar.restart_electron_clicked.connect(self._on_restart_electron_apps)
         layout.addWidget(self.restart_bar)
 
-        self.health_pills = HealthPillBar(container)
+        self.health_pills = HealthPillBar(container, capabilities=self.capabilities)
         self.health_pills.fix_requested.connect(self._handle_fix_action)
         layout.addWidget(self.health_pills)
 
@@ -276,14 +308,21 @@ class VeilMainWindow(QWidget):
         sys_layout.setContentsMargins(6, 4, 6, 4)
         sys_layout.setSpacing(4)
 
-        self.tz_chk = QCheckBox("Auto-sync Windows Timezone with VPN exit", sys_box)
-        self.tz_chk.setAccessibleName("Auto sync Windows timezone")
+        tz_label = (
+            "Auto-sync Windows Timezone with VPN exit"
+            if self.capabilities.os_name == "windows"
+            else "Auto-sync System Timezone with VPN exit"
+        )
+        self.tz_chk = QCheckBox(tz_label, sys_box)
+        self.tz_chk.setAccessibleName("Auto sync system timezone")
         self.tz_chk.toggled.connect(self._on_tz_toggled)
         sys_layout.addWidget(self.tz_chk)
 
         ks_row = QHBoxLayout()
-        self.ks_chk = QCheckBox("WFP Kill Switch (Dynamic Crash-Safe)", sys_box)
-        self.ks_chk.setAccessibleName("Toggle WFP kill switch")
+        self.ks_chk = QCheckBox(self.capabilities.kill_switch_label, sys_box)
+        self.ks_chk.setAccessibleName(
+            f"Toggle {self.capabilities.firewall_engine_label} kill switch"
+        )
         self.ks_chk.toggled.connect(self._on_kill_switch_toggled)
         self.lan_excl_chk = QCheckBox("Preserve LAN (RFC 1918 + Local)", sys_box)
         self.lan_excl_chk.setChecked(True)
@@ -292,15 +331,23 @@ class VeilMainWindow(QWidget):
         ks_row.addWidget(self.lan_excl_chk)
         sys_layout.addLayout(ks_row)
 
-        self.ipv6_chk = QCheckBox("Block Non-Tunnel IPv6 Egress (WFP 2000::/3)", sys_box)
+        fw_engine = self.capabilities.firewall_engine_label
+        self.ipv6_chk = QCheckBox(
+            f"Block Non-Tunnel IPv6 Egress ({fw_engine} 2000::/3)",
+            sys_box,
+        )
         self.ipv6_chk.toggled.connect(self._on_ipv6_toggled)
         sys_layout.addWidget(self.ipv6_chk)
 
-        self.smhnr_chk = QCheckBox("Reduce Multi-Interface DNS Racing (Disable SMHNR)", sys_box)
+        self.smhnr_chk = QCheckBox(self.capabilities.dns_guard_label, sys_box)
         self.smhnr_chk.toggled.connect(self._on_smhnr_toggled)
-        sys_layout.addWidget(self.smhnr_chk)
+        if self.capabilities.supports_dns_racing_guard:
+            sys_layout.addWidget(self.smhnr_chk)
+        else:
+            self.smhnr_chk.setVisible(False)
 
-        self.fw_chk = QCheckBox("Block WebRTC STUN/TURN UDP (Windows Firewall)", sys_box)
+        webrtc_engine = "Windows Firewall" if self.capabilities.os_name == "windows" else fw_engine
+        self.fw_chk = QCheckBox(f"Block WebRTC STUN/TURN UDP ({webrtc_engine})", sys_box)
         self.fw_chk.toggled.connect(self._on_fw_toggled)
         sys_layout.addWidget(self.fw_chk)
 
@@ -308,11 +355,30 @@ class VeilMainWindow(QWidget):
         self.hosts_chk.toggled.connect(self._on_hosts_toggled)
         sys_layout.addWidget(self.hosts_chk)
 
-        self.loc_chk = QCheckBox("Block Windows OS Location Service (DisableLocation)", sys_box)
+        self.loc_chk = QCheckBox(self.capabilities.location_guard_label, sys_box)
         self.loc_chk.toggled.connect(self._on_loc_toggled)
-        sys_layout.addWidget(self.loc_chk)
 
-        self.startup_chk = QCheckBox("Start Veil Tray at Windows logon (Unprivileged)", sys_box)
+        self.loc_tcc_widget = QWidget(sys_box)
+        loc_tcc_row = QHBoxLayout(self.loc_tcc_widget)
+        loc_tcc_row.setContentsMargins(0, 0, 0, 0)
+        loc_tcc_row.setSpacing(6)
+        self.loc_tcc_lbl = plain_label(
+            "Location Services: Managed by macOS TCC (read-only)",
+            parent=self.loc_tcc_widget,
+        )
+        self.open_loc_settings_btn = QPushButton("Open Location Settings...", self.loc_tcc_widget)
+        self.open_loc_settings_btn.clicked.connect(self._on_open_location_settings)
+        loc_tcc_row.addWidget(self.loc_tcc_lbl, 1)
+        loc_tcc_row.addWidget(self.open_loc_settings_btn)
+
+        if self.capabilities.supports_location_toggle:
+            sys_layout.addWidget(self.loc_chk)
+            self.loc_tcc_widget.setVisible(False)
+        else:
+            self.loc_chk.setVisible(False)
+            sys_layout.addWidget(self.loc_tcc_widget)
+
+        self.startup_chk = QCheckBox(self.capabilities.startup_label, sys_box)
         self.startup_chk.toggled.connect(self._on_startup_toggled)
         sys_layout.addWidget(self.startup_chk)
         layout.addWidget(sys_box)
@@ -346,6 +412,16 @@ class VeilMainWindow(QWidget):
 
         self.policy_status_lbl = plain_label("Policy state -> Checking...", parent=br_box)
         br_layout.addWidget(self.policy_status_lbl)
+
+        self.policy_caveat_lbl = plain_label("", parent=br_box)
+        self.policy_caveat_lbl.setWordWrap(True)
+        br_layout.addWidget(self.policy_caveat_lbl)
+        if self.capabilities.browser_policy_caveats:
+            self.policy_caveat_lbl.setText(
+                "Note: " + " ".join(self.capabilities.browser_policy_caveats)
+            )
+        else:
+            self.policy_caveat_lbl.setVisible(False)
 
         cdp_row = QHBoxLayout()
         self.launch_cdp_btn = QPushButton("Launch Shielded Chrome (Pipe)", br_box)
@@ -408,9 +484,13 @@ class VeilMainWindow(QWidget):
         self.use_lookup_proxy_chk.toggled.connect(lambda _: self._save_user_config())
         proxy_layout.addWidget(self.use_lookup_proxy_chk)
 
-        self.sys_proxy_chk = QCheckBox(
-            "Apply proxy above as Windows System Proxy (HKCU)", proxy_box
-        )
+        if self.capabilities.os_name == "windows":
+            sys_proxy_label = "Apply proxy above as Windows System Proxy (HKCU)"
+        elif self.capabilities.os_name == "macos":
+            sys_proxy_label = "Apply proxy above as macOS System Proxy (networksetup)"
+        else:
+            sys_proxy_label = "Apply proxy above as Desktop System Proxy (GNOME gsettings)"
+        self.sys_proxy_chk = QCheckBox(sys_proxy_label, proxy_box)
         self.sys_proxy_chk.toggled.connect(self._on_sys_proxy_toggled)
         proxy_layout.addWidget(self.sys_proxy_chk)
         layout.addWidget(proxy_box)
@@ -426,12 +506,22 @@ class VeilMainWindow(QWidget):
         adv_layout.addWidget(cidr_lbl)
         adv_layout.addWidget(self.custom_cidrs_input)
 
-        vpn_apps_lbl = QLabel("Allowed &VPN / Proxy Executables (.exe, comma-separated):", adv_box)
+        if self.capabilities.os_name == "windows":
+            vpn_apps_text = "Allowed &VPN / Proxy Executables (.exe, comma-separated):"
+            vpn_apps_hint = r"e.g. C:\Program Files\WireGuard\wireguard.exe, C:\Tools\xray\xray.exe"
+        else:
+            vpn_apps_text = "Allowed &VPN / Proxy Executables (Windows WFP only):"
+            vpn_apps_hint = "Windows WFP only (Linux/macOS use tunnel-interface Kill Switch)"
+        vpn_apps_lbl = QLabel(vpn_apps_text, adv_box)
         self.vpn_apps_input = QLineEdit(adv_box)
         vpn_apps_lbl.setBuddy(self.vpn_apps_input)
-        self.vpn_apps_input.setPlaceholderText(
-            r"e.g. C:\Program Files\WireGuard\wireguard.exe, C:\Tools\xray\xray.exe"
-        )
+        self.vpn_apps_input.setPlaceholderText(vpn_apps_hint)
+        if self.capabilities.os_name != "windows":
+            self.vpn_apps_input.setEnabled(False)
+            self.vpn_apps_input.setToolTip(
+                "Per-executable Kill Switch allowlists are Windows WFP only; "
+                "Linux nftables and macOS pf use tunnel-interface Kill Switch mode."
+            )
         self.vpn_apps_input.editingFinished.connect(self._save_user_config)
         adv_layout.addWidget(vpn_apps_lbl)
         adv_layout.addWidget(self.vpn_apps_input)
@@ -461,8 +551,14 @@ class VeilMainWindow(QWidget):
         self.export_cfg_btn.clicked.connect(self._on_export_config)
         self.import_cfg_btn = QPushButton("Import Config...", cfg_box)
         self.import_cfg_btn.clicked.connect(self._on_import_config)
+        self.export_mobileconfig_btn = QPushButton("Export .mobileconfig...", cfg_box)
+        self.export_mobileconfig_btn.clicked.connect(self._on_export_mobileconfig)
         cfg_row.addWidget(self.export_cfg_btn)
         cfg_row.addWidget(self.import_cfg_btn)
+        if self.capabilities.os_name == "macos":
+            cfg_row.addWidget(self.export_mobileconfig_btn)
+        else:
+            self.export_mobileconfig_btn.setVisible(False)
         layout.addWidget(cfg_box)
         layout.addStretch(1)
 
@@ -471,7 +567,9 @@ class VeilMainWindow(QWidget):
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self)
-        self.tray.setIcon(make_tray_state_icon("unprotected"))
+        self.tray.setIcon(
+            make_tray_state_icon("unprotected", monochrome_mask=self._use_monochrome_tray)
+        )
         self.tray_menu = QMenu(self)
 
         self.tray_status_act = QAction("Veil — Unprotected", self)
@@ -511,28 +609,79 @@ class VeilMainWindow(QWidget):
                 else None
             )
         )
-        self.tray.show()
+        if self._tray_available:
+            self.tray.show()
+        elif self.capabilities.supports_system_tray_retry:
+            self._start_tray_availability_retry()
+
+    def _has_live_tray(self) -> bool:
+        return bool(
+            self._tray_available
+            and self.tray.isVisible()
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        )
+
+    def _start_tray_availability_retry(self) -> None:
+        if self._tray_retry_timer is not None:
+            return
+        self._tray_retry_timer = QTimer(self)
+        self._tray_retry_timer.setInterval(_TRAY_RETRY_INTERVAL_MS)
+        self._tray_retry_timer.timeout.connect(self._on_tray_retry_tick)
+        self._tray_retry_timer.start()
+
+    def _on_tray_retry_tick(self) -> None:
+        if self._shutting_down:
+            return
+        self._tray_retry_count += 1
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_available = True
+            self.tray.show()
+            if self._tray_retry_timer is not None:
+                self._tray_retry_timer.stop()
+            self.activity_log.append_event("INFO", "System tray became available (SNI connected).")
+            return
+        if self._tray_retry_count >= _TRAY_RETRY_MAX_ATTEMPTS:
+            if self._tray_retry_timer is not None:
+                self._tray_retry_timer.stop()
+            self.activity_log.append_event(
+                "WARN",
+                "System tray unavailable (on GNOME Wayland, install AppIndicator extension). "
+                "Closing the window will minimize instead of hiding.",
+            )
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() == QEvent.Type.ThemeChange:
             app = QApplication.instance()
             if isinstance(app, QApplication):
-                apply_windows11_theme(app)
-                sync_dwm_window_chrome(self, dark=is_dark_color_scheme())
+                apply_platform_theme(app, platform=self.capabilities.os_name)
+                self.session_adapter.sync_window_chrome(self, dark=is_dark_color_scheme())
         super().changeEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.hide()
+            if self.capabilities.os_name == "linux" and not self._has_live_tray():
+                self.showMinimized()
+            else:
+                self.hide()
             event.accept()
             return
         super().keyPressEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._shutting_down:
+        if self._shutting_down or QApplication.closingDown():
             event.accept()
             return
         event.ignore()
+        if self.capabilities.os_name == "linux" and not self._has_live_tray():
+            # Never hide invisibly on GNOME Wayland when no StatusNotifierItem tray exists.
+            self.showMinimized()
+            if not self._first_minimize_notified:
+                self._first_minimize_notified = True
+                self.activity_log.append_event(
+                    "INFO",
+                    "System tray unavailable; minimized to taskbar instead of hiding.",
+                )
+            return
         self.hide()
         if not self._first_minimize_notified and self.tray.isVisible():
             self._first_minimize_notified = True
@@ -583,11 +732,14 @@ class VeilMainWindow(QWidget):
         )
         if is_strict:
             return "strict"
+        dns_guard_checked = (
+            self.smhnr_chk.isChecked() if self.capabilities.supports_dns_racing_guard else False
+        )
         is_standard = (
             self.tz_chk.isChecked()
             and not self.ks_chk.isChecked()
             and not self.ipv6_chk.isChecked()
-            and not self.smhnr_chk.isChecked()
+            and not dns_guard_checked
             and not self.fw_chk.isChecked()
             and not self.hosts_chk.isChecked()
             and not self.doh_disable_chk.isChecked()
@@ -647,8 +799,8 @@ class VeilMainWindow(QWidget):
         raw_apps = [x.strip() for x in self.vpn_apps_input.text().split(",") if x.strip()]
         try:
             self.config.custom_lan_cidrs = raw_cidrs
-            self.config.vpn_app_paths = raw_apps
-            self.config.validate()
+            self.config.vpn_app_paths = raw_apps if self.capabilities.os_name == "windows" else []
+            self.config.validate(target_os=self.capabilities.os_name)
         except ValueError as exc:
             self.error_banner.show_error(f"Invalid network setting: {exc}", show_retry=False)
             self.config.custom_lan_cidrs = []
@@ -668,14 +820,24 @@ class VeilMainWindow(QWidget):
         fn: Callable[[], Any],
         on_done: Callable[[Any, Exception | None], None],
     ) -> None:
+        if self._shutting_down:
+            return
+
         def _wrapped() -> None:
+            if self._shutting_down:
+                return
             try:
                 res = fn()
-                self._op_bridge.completed.emit(on_done, res, None)
+                if not self._shutting_down:
+                    self._op_bridge.completed.emit(on_done, res, None)
             except Exception as exc:
-                self._op_bridge.completed.emit(on_done, None, exc)
+                if not self._shutting_down:
+                    self._op_bridge.completed.emit(on_done, None, exc)
 
-        self.executor.submit(_wrapped)
+        try:
+            self.executor.submit(_wrapped)
+        except RuntimeError:
+            logger.debug("Ignored background task submission during shutdown.")
 
     def _handle_op_completed(
         self,
@@ -686,40 +848,82 @@ class VeilMainWindow(QWidget):
         if not self._shutting_down:
             callback(result, error)
 
+    @staticmethod
+    def _extract_firewall_status(status: dict[str, Any]) -> dict[str, Any]:
+        fw = status.get("firewall")
+        if isinstance(fw, dict):
+            return fw
+        wfp = status.get("wfp")
+        return wfp if isinstance(wfp, dict) else {}
+
+    @staticmethod
+    def _extract_dns_guard_active(status: dict[str, Any]) -> bool:
+        return bool(status.get("dns_guard_active") or status.get("smhnr_disabled"))
+
+    def _is_tz_synced(self) -> bool:
+        active_tz = str(self.last_backend_status.get("active_tz") or "")
+        active_iana = str(self.last_backend_status.get("active_iana_tz") or "")
+        if self.last_win_tz and active_tz and active_tz == self.last_win_tz:
+            return True
+        target_iana = self.last_info.iana_tz if self.last_info else ""
+        if not target_iana and self.capabilities.os_name != "windows" and self.last_win_tz:
+            target_iana = self.last_win_tz
+        if target_iana:
+            if active_iana == target_iana or active_tz == target_iana:
+                return True
+            candidate_iana = active_iana or (active_tz if is_valid_iana_tz(active_tz) else "")
+            if (
+                candidate_iana
+                and is_valid_iana_tz(target_iana)
+                and is_valid_iana_tz(candidate_iana)
+            ):
+                target_off = effective_utc_offset_minutes(target_iana)
+                active_off = effective_utc_offset_minutes(candidate_iana)
+                if target_off is not None and active_off is not None and target_off == active_off:
+                    return True
+        return False
+
     def _refresh_overall_shield_ui(self) -> None:
-        wfp = self.last_backend_status.get("wfp") or {}
+        fw = self._extract_firewall_status(self.last_backend_status)
         pol = self.last_backend_status.get("browser_policies") or {}
 
-        # Update per-layer health pills (Active vs Off-by-choice vs Degraded).
-        tz_ok = bool(
-            self.last_win_tz and self.last_backend_status.get("active_tz") == self.last_win_tz
-        )
+        # Update per-layer health pills (Active vs Off-by-choice vs Degraded vs Read-Only).
+        tz_ok = self._is_tz_synced()
         if self.tz_chk.isChecked():
-            self.health_pills.set_pill_state("timezone", "active" if tz_ok else "degraded")
+            if tz_ok:
+                self.health_pills.set_pill_state("timezone", "active")
+            elif self.last_win_tz is None:
+                self.health_pills.set_pill_state("timezone", "degraded", "! Timezone: Pending")
+            else:
+                self.health_pills.set_pill_state("timezone", "degraded")
         else:
             self.health_pills.set_pill_state("timezone", "off")
 
-        if wfp.get("kill_switch_active"):
+        if fw.get("kill_switch_active"):
             self.health_pills.set_pill_state("kill_switch", "active")
-        elif (wfp.get("vpn_coexistence") or {}).get("conflict"):
-            mgr = wfp["vpn_coexistence"].get("managed_by", "VPN")
+        elif (fw.get("vpn_coexistence") or {}).get("conflict"):
+            mgr = fw["vpn_coexistence"].get("managed_by", "VPN")
             self.health_pills.set_pill_state("kill_switch", "active", f"✓ KS: {mgr}")
         else:
             self.health_pills.set_pill_state("kill_switch", "off")
 
-        self.health_pills.set_pill_state(
-            "ipv6", "active" if wfp.get("ipv6_guard_active") else "off"
-        )
-        self.health_pills.set_pill_state(
-            "smhnr", "active" if self.last_backend_status.get("smhnr_disabled") else "off"
-        )
+        self.health_pills.set_pill_state("ipv6", "active" if fw.get("ipv6_guard_active") else "off")
+        if self.capabilities.supports_dns_racing_guard:
+            dns_key = "smhnr" if self.capabilities.os_name == "windows" else "dns_guard"
+            self.health_pills.set_pill_state(
+                dns_key,
+                "active" if self._extract_dns_guard_active(self.last_backend_status) else "off",
+            )
         self.health_pills.set_pill_state(
             "hosts", "active" if self.last_backend_status.get("hosts_blocker") else "off"
         )
         self.health_pills.set_pill_state("browsers", "active" if any(pol.values()) else "off")
-        self.health_pills.set_pill_state(
-            "location", "active" if self.last_backend_status.get("location_blocked") else "off"
-        )
+        if self.capabilities.supports_location_toggle:
+            self.health_pills.set_pill_state(
+                "location", "active" if self.last_backend_status.get("location_blocked") else "off"
+            )
+        else:
+            self.health_pills.set_pill_state("location", "readonly", "i Location: TCC")
         self.health_pills.set_pill_state(
             "webrtc", "active" if self.last_backend_status.get("webrtc_firewall") else "off"
         )
@@ -750,13 +954,19 @@ class VeilMainWindow(QWidget):
         elif self.tz_chk.isChecked() and self.last_win_tz and not tz_ok:
             state = "partial"
             title = "Partial / Timezone Mismatch"
-            subtitle = "Windows timezone differs from detected VPN exit — click Timezone Fix."
+            os_label = "Windows" if self.capabilities.os_name == "windows" else "System"
+            subtitle = f"{os_label} timezone differs from detected VPN exit — click Timezone Fix."
+            self.tray_pause_act.setText("Pause Protection (15 min)")
+        elif active_layers == 0:
+            state = "partial"
+            title = "Partial / Waiting for Exit IP"
+            subtitle = "Timezone sync enabled; refresh exit IP to verify and sync."
             self.tray_pause_act.setText("Pause Protection (15 min)")
         else:
             state = "protected"
             title = f"Protected ({active_layers} active layer{'s' if active_layers != 1 else ''})"
-            coex = wfp.get("vpn_coexistence") or {}
-            if not wfp.get("kill_switch_active") and coex.get("conflict"):
+            coex = fw.get("vpn_coexistence") or {}
+            if not fw.get("kill_switch_active") and coex.get("conflict"):
                 mgr = coex.get("managed_by", "VPN")
                 subtitle = f"System privacy controls active. Kill switch managed by {mgr}."
             else:
@@ -764,7 +974,7 @@ class VeilMainWindow(QWidget):
             self.tray_pause_act.setText("Pause Protection (15 min)")
 
         self.shield_banner.set_state(state, title, subtitle, paused=self._pause_remaining_sec > 0)
-        self.tray.setIcon(make_tray_state_icon(state))
+        self.tray.setIcon(make_tray_state_icon(state, monochrome_mask=self._use_monochrome_tray))
         self.tray_status_act.setText(f"Veil — {title}")
 
         tip = f"Veil | {title}"
@@ -773,7 +983,11 @@ class VeilMainWindow(QWidget):
         self.tray.setToolTip(tip)
 
         # Low-noise toast notifications on meaningful state transitions only.
-        if state != self._last_shield_state and state in ("partial", "offline", "paused"):
+        if (
+            state != self._last_shield_state
+            and state in ("partial", "offline", "paused")
+            and self.tray.isVisible()
+        ):
             self.tray.showMessage("Veil Status Change", f"{title}: {subtitle}")
         self._last_shield_state = state
         self._refresh_restart_badges()
@@ -783,7 +997,10 @@ class VeilMainWindow(QWidget):
         if self._browser_restart_needed:
             badges.append("Restart browsers to apply updated policies")
         if self._smhnr_reboot_needed:
-            badges.append("Reboot recommended for SMHNR DNS Client reload")
+            if self.capabilities.os_name == "windows":
+                badges.append("Reboot recommended for SMHNR DNS Client reload")
+            else:
+                badges.append("Restart network service / reboot recommended for DNS reload")
         if self._stale_electron_apps:
             names = ", ".join(a.display_name for a in self._stale_electron_apps)
             badges.append(f"Restart Electron apps to refresh TZ: {names}")
@@ -791,14 +1008,19 @@ class VeilMainWindow(QWidget):
 
     def _sync_ui_from_system_state_async(self) -> None:
         def _probe() -> dict[str, Any]:
-            status = self.backend.get_status()
-            proxy_en, proxy_srv = get_system_proxy_status()
+            status = dict(self.backend.get_status())
+            proxy_en, proxy_srv = self.session_adapter.get_system_proxy_status()
             status["proxy_enabled"] = proxy_en
-            status["proxy_server_url"] = wininet_to_url_proxy(proxy_srv)
-            status["user_startup"] = is_user_startup_enabled()
+            try:
+                status["proxy_server_url"] = (
+                    self.session_adapter.normalize_proxy_for_httpx(proxy_srv) if proxy_srv else ""
+                )
+            except ValueError:
+                status["proxy_server_url"] = ""
+            status["user_startup"] = self.session_adapter.is_user_startup_enabled()
             loc_audit = status.get("location_audit")
             if isinstance(loc_audit, dict):
-                loc_audit.update(audit_user_location_state())
+                loc_audit.update(self.session_adapter.audit_user_location())
             return status
 
         def _apply(res: Any, err: Exception | None) -> None:
@@ -806,38 +1028,60 @@ class VeilMainWindow(QWidget):
                 self.error_banner.show_error(f"Could not read system state: {err}")
                 return
             self.last_backend_status = res
-            wfp = res.get("wfp") or {}
+            fw = self._extract_firewall_status(res)
             pol = res.get("browser_policies") or {}
             pause = res.get("pause") or {}
             self._pause_remaining_sec = int(pause.get("remaining_sec") or 0)
 
-            self._set_checked_quiet(self.ks_chk, bool(wfp.get("kill_switch_active")))
-            self._set_checked_quiet(self.ipv6_chk, bool(wfp.get("ipv6_guard_active")))
-            self._set_checked_quiet(self.smhnr_chk, bool(res.get("smhnr_disabled")))
+            self._set_checked_quiet(self.ks_chk, bool(fw.get("kill_switch_active")))
+            self._set_checked_quiet(self.ipv6_chk, bool(fw.get("ipv6_guard_active")))
+            if self.capabilities.supports_dns_racing_guard:
+                self._set_checked_quiet(self.smhnr_chk, self._extract_dns_guard_active(res))
             self._set_checked_quiet(self.fw_chk, bool(res.get("webrtc_firewall")))
             self._set_checked_quiet(self.policy_chk, any(pol.values()))
             self._set_checked_quiet(self.hosts_chk, bool(res.get("hosts_blocker")))
-            self._set_checked_quiet(self.loc_chk, bool(res.get("location_blocked")))
+            if self.capabilities.supports_location_toggle:
+                self._set_checked_quiet(self.loc_chk, bool(res.get("location_blocked")))
             self._set_checked_quiet(self.startup_chk, bool(res.get("user_startup")))
 
             parts = [f"{k}: {'ON' if v else 'OFF'}" for k, v in pol.items()]
             self.policy_status_lbl.setText("Policy state -> " + (" | ".join(parts) or "None"))
 
+            caveats = res.get("browser_policy_caveats")
+            if isinstance(caveats, list) and caveats:
+                self.policy_caveat_lbl.setText("Note: " + " ".join(str(c) for c in caveats))
+                self.policy_caveat_lbl.setVisible(True)
+
             proxy_url = str(res.get("proxy_server_url") or "")
             if proxy_url and not self.proxy_input.text().strip():
                 self.proxy_input.setText(proxy_url)
             self._set_checked_quiet(self.sys_proxy_chk, bool(res.get("proxy_enabled")))
-            self._update_parity_display(active_tz=str(res.get("active_tz") or "Unknown"))
+            active_tz = str(
+                res.get("active_tz_display")
+                or res.get("active_tz")
+                or res.get("active_iana_tz")
+                or "Unknown"
+            )
+            self._update_parity_display(active_tz=active_tz)
             self._refresh_overall_shield_ui()
 
         self._run_bg_op(_probe, _apply)
 
     def _update_parity_display(self, *, active_tz: str | None = None) -> None:
         if active_tz is None:
-            try:
-                active_tz = get_current_windows_tz()
-            except Exception:
-                active_tz = str(self.last_backend_status.get("active_tz") or "Unavailable")
+            cached = str(
+                self.last_backend_status.get("active_tz_display")
+                or self.last_backend_status.get("active_tz")
+                or self.last_backend_status.get("active_iana_tz")
+                or ""
+            )
+            if cached:
+                active_tz = cached
+            else:
+                try:
+                    active_tz = self.session_adapter.get_active_tz()
+                except Exception:
+                    active_tz = "Unavailable"
         if self.last_info:
             info = self.last_info
             self.parity_row.update_parity(
@@ -857,23 +1101,45 @@ class VeilMainWindow(QWidget):
             )
 
     def refresh_exit(self, force: bool = False) -> None:
-        if self.worker and self.worker.isRunning():
+        if self._shutting_down or (self.worker and self.worker.isRunning()):
             return
-        self.refresh_btn.setEnabled(False)
         raw_proxy = self.proxy_input.text().strip()
-        proxy = wininet_to_url_proxy(raw_proxy) if self.use_lookup_proxy_chk.isChecked() else None
-        self.worker = LookupWorker(self.detector, proxy=proxy or None, force=force, parent=self)
+        proxy: str | None = None
+        if self.use_lookup_proxy_chk.isChecked():
+            try:
+                proxy = self.session_adapter.normalize_proxy_for_httpx(raw_proxy) or None
+            except ValueError as exc:
+                self.error_banner.show_error(f"Invalid lookup proxy URL: {exc}", show_retry=False)
+                self.activity_log.append_event("ERROR", f"Invalid lookup proxy URL: {exc}")
+                return
+        self.refresh_btn.setEnabled(False)
+        self.worker = LookupWorker(
+            self.detector,
+            proxy=proxy,
+            force=force,
+            get_adapter_key=self.session_adapter.get_default_adapter_key,
+            get_active_tz=self.session_adapter.get_active_tz,
+            os_name=self.capabilities.os_name,
+            parent=self,
+        )
         self.worker.succeeded.connect(self._on_lookup_ok)
         self.worker.failed.connect(self._on_lookup_err)
         self.worker.start()
 
-    def _on_lookup_ok(self, info: ExitInfo, win_tz: str | None) -> None:
+    def _on_lookup_ok(
+        self,
+        info: ExitInfo,
+        target_tz: str | None,
+        os_tz: str | None = None,
+    ) -> None:
+        if self._shutting_down:
+            return
         self.refresh_btn.setEnabled(True)
         self.error_banner.clear()
         ip_changed = self.last_info is None or self.last_info.ip != info.ip
         self.last_info = info
-        self.last_win_tz = win_tz
-        self._update_parity_display()
+        self.last_win_tz = target_tz
+        self._update_parity_display(active_tz=os_tz)
         if ip_changed:
             self.activity_log.append_event(
                 "INFO", f"Exit IP changed to {info.ip} ({info.country_code}, {info.iana_tz})."
@@ -881,18 +1147,28 @@ class VeilMainWindow(QWidget):
             self._run_bg_op(self.backend.flush_dns, lambda _r, _e: None)
             self.sync_cdp_tabs(silent_if_none=True)
 
-        if self.tz_chk.isChecked() and win_tz:
-            self._sync_timezone_async(win_tz)
+        if self.tz_chk.isChecked() and target_tz:
+            self._sync_timezone_async(target_tz)
         else:
             self._refresh_overall_shield_ui()
 
     def _on_lookup_err(self, err: str) -> None:
+        if self._shutting_down:
+            return
         self.refresh_btn.setEnabled(True)
         self.error_banner.show_error(f"Exit IP lookup failed: {err}", show_retry=True)
         self.activity_log.append_event("ERROR", f"Exit IP lookup failed: {err}")
         self._refresh_overall_shield_ui()
 
-    def _sync_timezone_async(self, win_tz: str) -> None:
+    def _invoke_sync_timezone(self, target_tz: str) -> Any:
+        fn = self.backend.sync_timezone
+        params = inspect.signature(fn).parameters
+        if "country_code" in params:
+            cc = self.last_info.country_code if self.last_info else ""
+            return fn(target_tz, country_code=cc)
+        return fn(target_tz)
+
+    def _sync_timezone_async(self, target_tz: str) -> None:
         prev_tz = str(self.last_backend_status.get("active_tz") or "")
 
         def _done(res: Any, err: Exception | None) -> None:
@@ -901,21 +1177,30 @@ class VeilMainWindow(QWidget):
                 self._save_user_config()
                 self.error_banner.show_error(f"Timezone sync failed: {err}", show_retry=False)
                 self.activity_log.append_event("ERROR", f"Timezone sync failed: {err}")
+                self._refresh_overall_shield_ui()
                 return
-            active = str(res.get("active_tz", "")) if isinstance(res, dict) else win_tz
+            active = str(res.get("active_tz") or target_tz) if isinstance(res, dict) else target_tz
             self.last_backend_status["active_tz"] = active
+            self.last_backend_status["active_tz_display"] = active
+            if self.capabilities.os_name == "windows":
+                self.last_backend_status["active_iana_tz"] = windows_tz_to_sample_iana(active) or ""
+            else:
+                self.last_backend_status["active_iana_tz"] = active
             if prev_tz and prev_tz != active:
                 self._last_tz_change_utc = datetime.now(UTC)
                 self._check_stale_electron_apps_async()
             self._update_parity_display(active_tz=active)
-            self.activity_log.append_event("INFO", f"Windows timezone synced to {active}.")
+            os_label = "Windows" if self.capabilities.os_name == "windows" else "System"
+            self.activity_log.append_event("INFO", f"{os_label} timezone synced to {active}.")
             self._refresh_overall_shield_ui()
 
-        self._run_bg_op(lambda: self.backend.sync_timezone(win_tz), _done)
+        self._run_bg_op(lambda: self._invoke_sync_timezone(target_tz), _done)
 
     def _check_stale_electron_apps_async(self) -> None:
         def _probe() -> list[ElectronAppInstance]:
-            apps = find_stale_electron_apps(self.config.electron_apps, self._last_tz_change_utc)
+            apps = self.session_adapter.find_stale_electron_apps(
+                self.config.electron_apps, self._last_tz_change_utc
+            )
             return [a for a in apps if a.needs_restart]
 
         def _done(res: Any, _err: Exception | None) -> None:
@@ -929,19 +1214,21 @@ class VeilMainWindow(QWidget):
         if not self._stale_electron_apps:
             return
         names = ", ".join(a.display_name for a in self._stale_electron_apps)
-        reply = QMessageBox.question(
-            self,
-            "Restart Electron Apps?",
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Restart Electron Apps?")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
             f"Restart {names} to apply the new timezone?\n\n"
-            "Save any unsaved drafts or active MCP tool sessions before continuing.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            "Save any unsaved drafts or active MCP tool sessions before continuing."
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
             return
         for app_inst in list(self._stale_electron_apps):
             try:
-                soft_restart_electron_app(app_inst, confirmed=True)
+                self.session_adapter.soft_restart_electron_app(app_inst, confirmed=True)
                 self.activity_log.append_event("INFO", f"Soft-restarted {app_inst.display_name}.")
             except Exception as exc:
                 self.activity_log.append_event(
@@ -958,19 +1245,29 @@ class VeilMainWindow(QWidget):
             self._refresh_overall_shield_ui()
 
     def _on_kill_switch_toggled(self, checked: bool) -> None:
-        mode = "proxy_app_allowlist" if self.use_lookup_proxy_chk.isChecked() else "tunnel"
+        mode = (
+            "proxy_app_allowlist"
+            if (self.capabilities.os_name == "windows" and self.use_lookup_proxy_chk.isChecked())
+            else "tunnel"
+        )
+        fw_engine = self.capabilities.firewall_engine_label
 
         def _done(res: Any, err: Exception | None) -> None:
             if err is not None:
                 self._set_checked_quiet(self.ks_chk, not checked)
                 self.error_banner.show_error(f"Kill Switch error: {err}", show_retry=False)
                 return
-            if isinstance(res, dict) and res.get("deferred"):
+            if isinstance(res, dict) and (
+                res.get("deferred") or res.get("ok") is False or res.get("supported") is False
+            ):
                 self._set_checked_quiet(self.ks_chk, False)
-                self.activity_log.append_event("WARN", str(res.get("message", "Deferred to VPN.")))
+                msg = str(res.get("message") or res.get("reason") or "Deferred to VPN.")
+                self.activity_log.append_event("WARN", msg)
+                if res.get("supported") is False or not res.get("managed_by"):
+                    self.error_banner.show_error(msg, show_retry=False)
             else:
                 self.activity_log.append_event(
-                    "INFO", f"WFP Kill Switch {'enabled' if checked else 'disabled'}."
+                    "INFO", f"{fw_engine} Kill Switch {'enabled' if checked else 'disabled'}."
                 )
             self._sync_ui_from_system_state_async()
 
@@ -987,32 +1284,54 @@ class VeilMainWindow(QWidget):
         )
 
     def _on_ipv6_toggled(self, checked: bool) -> None:
+        fw_engine = self.capabilities.firewall_engine_label
+
         def _done(_res: Any, err: Exception | None) -> None:
             if err is not None:
                 self._set_checked_quiet(self.ipv6_chk, not checked)
                 self.error_banner.show_error(f"IPv6 Guard error: {err}", show_retry=False)
                 return
             self.activity_log.append_event(
-                "INFO", f"WFP IPv6 Guard {'enabled' if checked else 'disabled'}."
+                "INFO", f"{fw_engine} IPv6 Guard {'enabled' if checked else 'disabled'}."
             )
             self._sync_ui_from_system_state_async()
 
         self._run_bg_op(lambda: self.backend.set_ipv6_guard(checked), _done)
 
+    def _invoke_dns_guard(self, checked: bool) -> Any:
+        if hasattr(self.backend, "set_dns_leak_guard"):
+            return self.backend.set_dns_leak_guard(checked)
+        return self.backend.set_smhnr(checked)
+
     def _on_smhnr_toggled(self, checked: bool) -> None:
+        if not self.capabilities.supports_dns_racing_guard:
+            return
+        guard_name = "SMHNR" if self.capabilities.os_name == "windows" else "DNS Leak Guard"
+
         def _done(res: Any, err: Exception | None) -> None:
             if err is not None:
                 self._set_checked_quiet(self.smhnr_chk, not checked)
-                self.error_banner.show_error(f"SMHNR toggle failed: {err}", show_retry=False)
+                self.error_banner.show_error(f"{guard_name} toggle failed: {err}", show_retry=False)
+                return
+            if isinstance(res, dict) and (
+                res.get("ok") is False or res.get("deferred") or res.get("supported") is False
+            ):
+                self._set_checked_quiet(self.smhnr_chk, not checked)
+                msg = str(
+                    res.get("reason") or res.get("message") or f"{guard_name} could not be enabled."
+                )
+                self.activity_log.append_event("WARN", msg)
+                self.error_banner.show_error(msg, show_retry=False)
+                self._refresh_overall_shield_ui()
                 return
             if checked and isinstance(res, dict) and res.get("reboot_recommended"):
                 self._smhnr_reboot_needed = True
             self.activity_log.append_event(
-                "INFO", f"SMHNR protection {'enabled' if checked else 'restored'}."
+                "INFO", f"{guard_name} protection {'enabled' if checked else 'restored'}."
             )
             self._sync_ui_from_system_state_async()
 
-        self._run_bg_op(lambda: self.backend.set_smhnr(checked), _done)
+        self._run_bg_op(lambda: self._invoke_dns_guard(checked), _done)
 
     def _on_fw_toggled(self, checked: bool) -> None:
         def _done(_res: Any, err: Exception | None) -> None:
@@ -1040,7 +1359,18 @@ class VeilMainWindow(QWidget):
 
         self._run_bg_op(lambda: self.backend.set_hosts_blocker(checked), _done)
 
+    def _invoke_location_guard(self, checked: bool) -> Any:
+        fn = self.backend.set_location_guard
+        params = inspect.signature(fn).parameters
+        disable_auto = self.tz_chk.isChecked()
+        if "disable_auto_timezone" in params:
+            return fn(checked, disable_auto_timezone=disable_auto)
+        return fn(checked, disable_tzautoupdate=disable_auto)
+
     def _on_loc_toggled(self, checked: bool) -> None:
+        if not self.capabilities.supports_location_toggle:
+            return
+
         def _done(_res: Any, err: Exception | None) -> None:
             if err is not None:
                 self._set_checked_quiet(self.loc_chk, not checked)
@@ -1051,12 +1381,21 @@ class VeilMainWindow(QWidget):
             )
             self._sync_ui_from_system_state_async()
 
-        self._run_bg_op(
-            lambda: self.backend.set_location_guard(
-                checked, disable_tzautoupdate=self.tz_chk.isChecked()
-            ),
-            _done,
-        )
+        self._run_bg_op(lambda: self._invoke_location_guard(checked), _done)
+
+    def _on_open_location_settings(self) -> None:
+        try:
+            opened = self.session_adapter.open_location_settings()
+            if opened:
+                self.activity_log.append_event("INFO", "Opened OS Location Privacy Settings.")
+            else:
+                self.activity_log.append_event(
+                    "WARN", "Could not open OS Location Privacy Settings automatically."
+                )
+        except Exception as exc:
+            self.error_banner.show_error(
+                f"Could not open Location Settings: {exc}", show_retry=False
+            )
 
     def _on_policy_suboption_changed(self, _checked: bool) -> None:
         self._save_user_config()
@@ -1091,9 +1430,9 @@ class VeilMainWindow(QWidget):
     def _on_startup_toggled(self, checked: bool) -> None:
         try:
             msg = (
-                enable_user_startup(minimized=self.config.start_minimized)
+                self.session_adapter.enable_user_startup(minimized=self.config.start_minimized)
                 if checked
-                else disable_user_startup()
+                else self.session_adapter.disable_user_startup()
             )
             self.activity_log.append_event("INFO", msg)
         except Exception as exc:
@@ -1105,17 +1444,28 @@ class VeilMainWindow(QWidget):
         self._save_user_config()
 
     def _on_sys_proxy_toggled(self, checked: bool) -> None:
-        try:
+        proxy_text = self.proxy_input.text()
+        self.sys_proxy_chk.setEnabled(False)
+
+        def _op() -> str:
             if checked:
-                applied = enable_system_proxy(self.proxy_input.text())
+                return self.session_adapter.enable_system_proxy(proxy_text)
+            return self.session_adapter.restore_system_proxy()
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.sys_proxy_chk.setEnabled(True)
+            if err is not None:
+                self._set_checked_quiet(self.sys_proxy_chk, not checked)
+                self.error_banner.show_error(f"System proxy error: {err}", show_retry=False)
+                return
+            msg = str(res or "")
+            if checked:
                 self._save_user_config()
-                self.activity_log.append_event("INFO", f"Windows System Proxy enabled: {applied}")
+                self.activity_log.append_event("INFO", f"System Proxy enabled: {msg}")
             else:
-                msg = restore_system_proxy()
-                self.activity_log.append_event("INFO", msg)
-        except Exception as exc:
-            self._set_checked_quiet(self.sys_proxy_chk, not checked)
-            self.error_banner.show_error(f"System proxy error: {exc}", show_retry=False)
+                self.activity_log.append_event("INFO", msg or "System proxy restored.")
+
+        self._run_bg_op(_op, _done)
 
     def _on_launch_cdp(self) -> None:
         self.launch_cdp_btn.setEnabled(False)
@@ -1126,7 +1476,7 @@ class VeilMainWindow(QWidget):
         )
 
         def _launch() -> bool:
-            _exe, transport = launch_shielded_chrome_pipe(lang=lang)
+            _exe, transport = self.session_adapter.launch_shielded_chrome_pipe(lang=lang)
             return self.cdp_engine.attach_transport(transport)
 
         def _done(attached: Any, err: Exception | None) -> None:
@@ -1150,13 +1500,17 @@ class VeilMainWindow(QWidget):
         self._run_bg_op(_launch, _done)
 
     def sync_cdp_tabs(self, silent_if_none: bool = False) -> None:
-        if not self.last_info or (self.cdp_worker and self.cdp_worker.isRunning()):
+        if (
+            self._shutting_down
+            or not self.last_info
+            or (self.cdp_worker and self.cdp_worker.isRunning())
+        ):
             return
         self.cdp_worker = CDPSyncWorker(self.cdp_engine, self.last_info, parent=self)
         self.cdp_worker.finished_sync.connect(
             lambda count, msg: (
                 self.activity_log.append_event("INFO", msg)
-                if (count > 0 or not silent_if_none)
+                if (not self._shutting_down and (count > 0 or not silent_if_none))
                 else None
             )
         )
@@ -1198,15 +1552,16 @@ class VeilMainWindow(QWidget):
         self._run_bg_op(self.backend.resume_network_layers, _done)
 
     def _on_pause_tick(self) -> None:
-        if self._pause_remaining_sec <= 0:
+        if self._shutting_down or self._pause_remaining_sec <= 0:
             return
         self._pause_remaining_sec = max(0, self._pause_remaining_sec - 1)
         if self._pause_remaining_sec == 60 and not self._pause_warned_60s:
             self._pause_warned_60s = True
-            self.tray.showMessage(
-                "Veil Auto-Resume in 60s",
-                "Network protection will re-enable in 1 minute. Open Veil to extend.",
-            )
+            if self.tray.isVisible():
+                self.tray.showMessage(
+                    "Veil Auto-Resume in 60s",
+                    "Network protection will re-enable in 1 minute. Open Veil to extend.",
+                )
         if self._pause_remaining_sec == 0:
             self._on_resume_pause()
         else:
@@ -1221,12 +1576,14 @@ class VeilMainWindow(QWidget):
         info_snapshot = self.last_info
         status_snapshot = dict(self.last_backend_status)
         proxy_mode = self.use_lookup_proxy_chk.isChecked()
+        caps_snapshot = self.capabilities
 
         def _run() -> DiagnosticsReport:
             return run_leak_self_test(
                 info_snapshot,
                 status_snapshot,
                 proxy_mode=proxy_mode,
+                capabilities=caps_snapshot,
             )
 
         def _done(report: Any, err: Exception | None) -> None:
@@ -1238,19 +1595,38 @@ class VeilMainWindow(QWidget):
             self.activity_log.append_event(
                 "INFO", f"Leak self-test completed: {report.overall.upper()}"
             )
-            dlg = DiagnosticsDialog(report, parent=self)
+            live_caveats = status_snapshot.get("browser_policy_caveats")
+            caveats = (
+                tuple(str(c) for c in live_caveats)
+                if isinstance(live_caveats, list) and live_caveats
+                else self.capabilities.browser_policy_caveats
+            )
+            dlg = DiagnosticsDialog(report, parent=self, caveats=caveats)
             dlg.fix_requested.connect(self._handle_fix_action)
             dlg.exec()
 
         self._run_bg_op(_run, _done)
 
     def _handle_fix_action(self, action: str) -> None:
-        if action in ("sync_timezone", "timezone") and self.last_win_tz:
-            self._sync_timezone_async(self.last_win_tz)
+        if action in ("sync_timezone", "timezone"):
+            if self.last_win_tz:
+                self._sync_timezone_async(self.last_win_tz)
+            else:
+                self.refresh_exit(force=True)
         elif action == "refresh_ip":
             self.refresh_exit(force=True)
-        elif action in ("enable_smhnr", "smhnr"):
-            self.smhnr_chk.setChecked(True)
+        elif action == "flush_dns":
+
+            def _on_flushed(_res: Any, err: Exception | None) -> None:
+                if err is not None:
+                    self.error_banner.show_error(f"DNS cache flush failed: {err}", show_retry=False)
+                    return
+                self.activity_log.append_event("INFO", "Flushed OS DNS cache.")
+
+            self._run_bg_op(self.backend.flush_dns, _on_flushed)
+        elif action in ("enable_smhnr", "smhnr", "enable_dns_guard", "dns_guard"):
+            if self.capabilities.supports_dns_racing_guard:
+                self.smhnr_chk.setChecked(True)
         elif action in ("enable_ipv6_guard", "ipv6"):
             self.ipv6_chk.setChecked(True)
         elif action in ("reapply_hosts", "hosts"):
@@ -1261,9 +1637,12 @@ class VeilMainWindow(QWidget):
             self, "Export Veil Config", "veil-config.json", "JSON (*.json)"
         )
         if dest:
-            self._save_user_config()
-            self.config_store.export_to(Path(dest), self.config)
-            self.activity_log.append_event("INFO", f"Exported config to {dest}.")
+            try:
+                self._save_user_config()
+                self.config_store.export_to(Path(dest), self.config)
+                self.activity_log.append_event("INFO", f"Exported config to {dest}.")
+            except Exception as exc:
+                self.error_banner.show_error(f"Config export failed: {exc}", show_retry=False)
 
     def _on_import_config(self) -> None:
         src, _ = QFileDialog.getOpenFileName(self, "Import Veil Config", "", "JSON (*.json)")
@@ -1275,14 +1654,43 @@ class VeilMainWindow(QWidget):
             except Exception as exc:
                 self.error_banner.show_error(f"Config import failed: {exc}", show_retry=False)
 
+    def _on_export_mobileconfig(self) -> None:
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export macOS Browser Privacy Profile",
+            "veil-browser-policies.mobileconfig",
+            "Configuration Profile (*.mobileconfig)",
+        )
+        if not dest:
+            return
+        try:
+            from backends.macos.browser_policies import export_mobileconfig
+
+            export_mobileconfig(
+                Path(dest),
+                {
+                    "disable_doh": self.doh_disable_chk.isChecked(),
+                    "disable_quic": self.quic_disable_chk.isChecked(),
+                    "block_geolocation": self.config.browser_geo_block,
+                    "disable_telemetry": self.config.browser_telemetry_disable,
+                },
+            )
+            self.activity_log.append_event(
+                "INFO", f"Exported macOS .mobileconfig profile to {dest}."
+            )
+        except Exception as exc:
+            self.error_banner.show_error(
+                f"Could not export .mobileconfig profile: {exc}", show_retry=False
+            )
+
     def restore_all(self) -> None:
         def _op() -> dict[str, Any]:
             res = self.backend.restore_all_defaults()
             notes = list(res.get("notes") or [])
             errors = list(res.get("errors") or [])
             try:
-                msg = restore_system_proxy()
-                if "Restored" in msg:
+                msg = self.session_adapter.restore_system_proxy()
+                if "restored" in msg.lower():
                     notes.append("Proxy restored")
             except Exception as exc:
                 errors.append(f"Proxy: {exc}")
@@ -1304,25 +1712,24 @@ class VeilMainWindow(QWidget):
         self._run_bg_op(_op, _done)
 
     def _toggle_visible(self) -> None:
-        if self.isVisible():
+        if self.isVisible() and not self.isMinimized():
             self.hide()
         else:
-            self.show()
+            self.showNormal()
             self.raise_()
             self.activateWindow()
 
-    def shutdown_and_quit(self, *, restore_defaults: bool = False) -> None:
-        """Stop timers, workers, CDP engine, network monitor, and optionally restore defaults."""
+    def cleanup_for_quit(self) -> None:
+        """Idempotently stop all timers, background workers, network monitor, and tray icon."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         self._shutting_down = True
         self.poll_timer.stop()
         self.pause_tick_timer.stop()
+        if self._tray_retry_timer is not None:
+            self._tray_retry_timer.stop()
         self.net_monitor.stop()
-        if restore_defaults:
-            try:
-                self.backend.restore_all_defaults()
-                restore_system_proxy()
-            except Exception as exc:
-                logger.warning("Restore on quit failed: %s", exc)
         if self.worker and self.worker.isRunning():
             self.worker.wait(2000)
         if self.cdp_worker and self.cdp_worker.isRunning():
@@ -1330,6 +1737,17 @@ class VeilMainWindow(QWidget):
         self.cdp_engine.close()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.tray.hide()
+
+    def shutdown_and_quit(self, *, restore_defaults: bool = False) -> None:
+        """Stop timers, workers, CDP engine, network monitor, and optionally restore defaults."""
+        self._shutting_down = True
+        if restore_defaults:
+            try:
+                self.backend.restore_all_defaults()
+                self.session_adapter.restore_system_proxy()
+            except Exception as exc:
+                logger.warning("Restore on quit failed: %s", exc)
+        self.cleanup_for_quit()
         app = QApplication.instance()
         if app is not None:
             app.quit()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.diagnostics import DiagnosticsReport
+from core.platform_protocol import PlatformCapabilities
 from ui.icons import STATE_COLORS, make_country_badge_pixmap, make_tray_state_icon
 
 
@@ -152,7 +155,7 @@ class ErrorBanner(QFrame):
 
 
 class RestartBadgeBar(QFrame):
-    """Auto-clearing restart-required badges for browsers, Electron apps, and SMHNR."""
+    """Auto-clearing restart-required badges for browsers, Electron apps, and DNS reload."""
 
     restart_electron_clicked = Signal()
 
@@ -181,7 +184,7 @@ class RestartBadgeBar(QFrame):
 
 
 class HealthPillBar(QWidget):
-    """Per-layer health pills separating Active / Off-by-choice / Drifted with inline Fix."""
+    """Per-layer health pills separating Active / Off-by-choice / Drifted / Read-Only."""
 
     fix_requested = Signal(str)
 
@@ -196,15 +199,22 @@ class HealthPillBar(QWidget):
         ("webrtc", "WebRTC"),
     )
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        capabilities: PlatformCapabilities | None = None,
+    ) -> None:
         super().__init__(parent)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(4)
         self._pills: dict[str, QPushButton] = {}
         self._states: dict[str, str] = {}
+        self._pill_specs: tuple[tuple[str, str], ...] = self._build_pill_specs(capabilities)
+        self._titles: dict[str, str] = dict(self._pill_specs)
 
-        for idx, (key, title) in enumerate(self.PILL_KEYS):
+        for idx, (key, title) in enumerate(self._pill_specs):
             btn = QPushButton(f"○ {title}: Off", self)
             btn.setObjectName("healthPill")
             btn.setMinimumWidth(0)
@@ -216,17 +226,52 @@ class HealthPillBar(QWidget):
         for col in range(4):
             grid.setColumnStretch(col, 1)
 
+    @classmethod
+    def _build_pill_specs(
+        cls, capabilities: PlatformCapabilities | None
+    ) -> tuple[tuple[str, str], ...]:
+        if capabilities is None or capabilities.os_name == "windows":
+            return cls.PILL_KEYS
+        specs: list[tuple[str, str]] = [
+            ("timezone", "Timezone"),
+            ("kill_switch", "Kill Switch"),
+            ("ipv6", "IPv6"),
+        ]
+        if capabilities.supports_dns_racing_guard:
+            specs.append(("dns_guard", "DNS Guard"))
+        specs.extend(
+            [
+                ("hosts", "Hosts"),
+                ("browsers", "Browsers"),
+                ("location", "Location"),
+                ("webrtc", "WebRTC"),
+            ]
+        )
+        return tuple(specs)
+
+    @property
+    def pill_keys(self) -> tuple[tuple[str, str], ...]:
+        """Return the active (key, title) pill specifications for this platform."""
+        return self._pill_specs
+
     def _on_pill_clicked(self, key: str) -> None:
         if self._states.get(key) in ("degraded", "failed"):
             self.fix_requested.emit(key)
 
     def set_pill_state(self, key: str, state: str, label_override: str | None = None) -> None:
-        """Set pill state: 'active' | 'off' | 'degraded' | 'failed'."""
-        btn = self._pills.get(key)
+        """Set pill state: 'active' | 'off' | 'degraded' | 'failed' | 'readonly'."""
+        resolved_key = key
+        if (
+            resolved_key not in self._pills
+            and resolved_key == "smhnr"
+            and "dns_guard" in self._pills
+        ):
+            resolved_key = "dns_guard"
+        btn = self._pills.get(resolved_key)
         if btn is None:
             return
-        self._states[key] = state
-        title = dict(self.PILL_KEYS)[key]
+        self._states[resolved_key] = state
+        title = self._titles[resolved_key]
         if state == "active":
             btn.setText(label_override or f"✓ {title}: ON")
             btn.setStyleSheet("border: 1px solid #10b981;")
@@ -239,6 +284,12 @@ class HealthPillBar(QWidget):
             btn.setText(label_override or f"✕ {title}: Fix")
             btn.setStyleSheet("border: 2px solid #ef4444; font-weight: 600;")
             btn.setToolTip(f"{title} failed — click to retry.")
+        elif state == "readonly":
+            btn.setText(label_override or f"i {title}: TCC")
+            btn.setStyleSheet("")
+            btn.setToolTip(
+                f"{title} is managed by OS privacy controls (read-only audit; not toggled by Veil)."
+            )
         else:
             btn.setText(label_override or f"○ {title}: Off")
             btn.setStyleSheet("")
@@ -254,7 +305,13 @@ class DiagnosticsDialog(QDialog):
 
     fix_requested = Signal(str)
 
-    def __init__(self, report: DiagnosticsReport, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        report: DiagnosticsReport,
+        parent: QWidget | None = None,
+        *,
+        caveats: Sequence[str] = (),
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Veil — Leak Self-Test Report")
         self.setMinimumWidth(480)
@@ -287,6 +344,20 @@ class DiagnosticsDialog(QDialog):
             vbox.addWidget(summary)
             vbox.addWidget(detail)
             layout.addWidget(box)
+
+        cleaned_caveats = [c.strip() for c in caveats if c and c.strip()]
+        if cleaned_caveats:
+            notes_box = QFrame(self)
+            notes_box.setFrameShape(QFrame.Shape.StyledPanel)
+            notes_layout = QVBoxLayout(notes_box)
+            notes_layout.setContentsMargins(8, 6, 8, 6)
+            notes_lbl = plain_label(
+                "Platform notes: " + " | ".join(cleaned_caveats),
+                parent=notes_box,
+            )
+            notes_lbl.setWordWrap(True)
+            notes_layout.addWidget(notes_lbl)
+            layout.addWidget(notes_box)
 
         close_btn = QPushButton("Close", self)
         close_btn.clicked.connect(self.accept)
