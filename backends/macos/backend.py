@@ -1,0 +1,398 @@
+"""macOS PlatformBackend orchestrating pf anchors, DNS flush, TZ, hosts, plists, and recovery."""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from typing import Any
+
+from backends.macos.browser_policies import MacosBrowserPolicyManager
+from backends.macos.dns import MacosDnsManager
+from backends.macos.firewall import MacosPfEngine
+from backends.macos.hosts import MacosHostsBlocker
+from backends.macos.ipc import MacosUdsClient, is_macos_daemon_available
+from backends.macos.runner import MacCommandRunner, SubprocessMacCommandRunner
+from backends.macos.timezone import MacosTimezoneManager
+from core.paths import get_service_state_file
+from core.pause_manager import NetworkPauseManager
+from core.platform_protocol import MACOS_CAPABILITIES, PlatformBackend, PlatformCapabilities
+from core.state_store import StateCorruptionError, StateStore
+
+logger = logging.getLogger(__name__)
+
+
+class MacosPlatformBackend:
+    """Privileged macOS PlatformBackend hosted by LaunchDaemon (or local root fallback)."""
+
+    def __init__(
+        self,
+        *,
+        store: StateStore | None = None,
+        runner: MacCommandRunner | None = None,
+        firewall: MacosPfEngine | None = None,
+        dns: MacosDnsManager | None = None,
+        timezone: MacosTimezoneManager | None = None,
+        hosts: MacosHostsBlocker | None = None,
+        browser_policies: MacosBrowserPolicyManager | None = None,
+        enable_pause_timer: bool = True,
+    ) -> None:
+        self.store = store if store is not None else StateStore(get_service_state_file())
+        self.runner: MacCommandRunner = (
+            runner if runner is not None else SubprocessMacCommandRunner()
+        )
+        self.firewall = (
+            firewall
+            if firewall is not None
+            else MacosPfEngine(store=self.store, runner=self.runner)
+        )
+        self.dns = dns if dns is not None else MacosDnsManager(runner=self.runner)
+        self.timezone = (
+            timezone
+            if timezone is not None
+            else MacosTimezoneManager(store=self.store, runner=self.runner)
+        )
+        self.hosts = (
+            hosts
+            if hosts is not None
+            else MacosHostsBlocker(store=self.store, flush_dns_fn=self.dns.flush_dns)
+        )
+        self.browser_policies = (
+            browser_policies
+            if browser_policies is not None
+            else MacosBrowserPolicyManager(runner=self.runner, store=self.store)
+        )
+        self._last_ks_kwargs: dict[str, Any] = {}
+        self._last_v6_kwargs: dict[str, Any] = {}
+        self.pause_manager = NetworkPauseManager(
+            self.store,
+            {
+                "kill_switch": (
+                    lambda: self.firewall.kill_switch_active,
+                    self._pause_kill_switch,
+                    self._resume_kill_switch,
+                ),
+                "ipv6_guard": (
+                    lambda: self.firewall.ipv6_guard_active,
+                    self._pause_ipv6_guard,
+                    self._resume_ipv6_guard,
+                ),
+                "hosts": (
+                    self.hosts.is_enabled,
+                    self.hosts.disable,
+                    self.hosts.enable,
+                ),
+                "webrtc_firewall": (
+                    lambda: self.firewall.webrtc_block_active,
+                    self.firewall.disable_webrtc_block,
+                    self.firewall.enable_webrtc_block,
+                ),
+            },
+            enable_timer=enable_pause_timer,
+        )
+
+    def _save_pause_kwarg(self, key: str, kwargs: dict[str, Any]) -> None:
+        if not kwargs:
+            return
+        existing = self.store.get_subsystem("pause_fw_kwargs")
+        merged = dict((existing or {}).get("baseline") or {})
+        merged[key] = dict(kwargs)
+        if existing and existing.get("applied"):
+            self.store.update_baseline("pause_fw_kwargs", merged)
+        else:
+            self.store.record_apply("pause_fw_kwargs", merged, veil_owned=True)
+
+    def _load_pause_kwarg(self, key: str, fallback: dict[str, Any]) -> dict[str, Any]:
+        if fallback:
+            return dict(fallback)
+        entry = self.store.get_subsystem("pause_fw_kwargs")
+        saved = ((entry or {}).get("baseline") or {}).get(key)
+        return dict(saved) if isinstance(saved, dict) else {}
+
+    def _clear_pause_kwarg(self, key: str) -> None:
+        entry = self.store.get_subsystem("pause_fw_kwargs")
+        if not entry:
+            return
+        baseline = dict(entry.get("baseline") or {})
+        baseline.pop(key, None)
+        if baseline:
+            self.store.update_baseline("pause_fw_kwargs", baseline)
+        else:
+            self.store.clear_after_restore("pause_fw_kwargs")
+
+    def _pause_kill_switch(self) -> dict[str, Any]:
+        if not self._last_ks_kwargs:
+            meta = (self.store.get_subsystem("kill_switch") or {}).get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("kwargs"), dict):
+                self._last_ks_kwargs = dict(meta["kwargs"])
+        self._save_pause_kwarg("kill_switch", self._last_ks_kwargs)
+        return self.firewall.disable_kill_switch()
+
+    def _resume_kill_switch(self) -> dict[str, Any]:
+        kwargs = self._load_pause_kwarg("kill_switch", self._last_ks_kwargs)
+        res = self.firewall.enable_kill_switch(**kwargs)
+        self._clear_pause_kwarg("kill_switch")
+        return res
+
+    def _pause_ipv6_guard(self) -> dict[str, Any]:
+        if not self._last_v6_kwargs:
+            meta = (self.store.get_subsystem("ipv6_guard") or {}).get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("kwargs"), dict):
+                self._last_v6_kwargs = dict(meta["kwargs"])
+        self._save_pause_kwarg("ipv6_guard", self._last_v6_kwargs)
+        return self.firewall.disable_ipv6_guard()
+
+    def _resume_ipv6_guard(self) -> dict[str, Any]:
+        kwargs = self._load_pause_kwarg("ipv6_guard", self._last_v6_kwargs)
+        res = self.firewall.enable_ipv6_guard(**kwargs)
+        self._clear_pause_kwarg("ipv6_guard")
+        return res
+
+    @property
+    def capabilities(self) -> PlatformCapabilities:
+        return MACOS_CAPABILITIES
+
+    def get_status(self) -> dict[str, Any]:
+        active_tz = self.timezone.get_current_tz()
+        fw_status = self.firewall.status()
+        pause_stat = self.pause_manager.status()
+        caps = self.capabilities
+        return {
+            "active_tz": active_tz,
+            "active_iana_tz": active_tz,
+            "active_tz_display": active_tz,
+            "firewall": fw_status,
+            "webrtc_firewall": self.firewall.webrtc_block_active,
+            "hosts_blocker": self.hosts.is_enabled(),
+            "browser_policies": self.browser_policies.get_status(),
+            "browser_policy_caveats": list(caps.browser_policy_caveats),
+            "dns_guard_active": False,
+            "dns_audit": self.dns.audit_dns_state(),
+            "location_blocked": False,
+            "location_audit": {
+                "status": "read_only_tcc",
+                "detail": "CoreLocation is protected by SIP/TCC on macOS.",
+            },
+            "pause": pause_stat,
+            "pause_until_utc": pause_stat["pause_until_utc"],
+            "capabilities": {
+                "os_name": caps.os_name,
+                "firewall_engine_label": caps.firewall_engine_label,
+                "supports_ephemeral_kill_switch": caps.supports_ephemeral_kill_switch,
+                "supports_dns_racing_guard": caps.supports_dns_racing_guard,
+                "dns_guard_label": caps.dns_guard_label,
+                "supports_location_toggle": caps.supports_location_toggle,
+                "supports_system_proxy_toggle": caps.supports_system_proxy_toggle,
+                "supports_ipv6_transitions_audit": caps.supports_ipv6_transitions_audit,
+                "browser_policy_caveats": list(caps.browser_policy_caveats),
+                "supports_system_tray_retry": caps.supports_system_tray_retry,
+                "kill_switch_label": caps.kill_switch_label,
+                "location_guard_label": caps.location_guard_label,
+                "startup_label": caps.startup_label,
+            },
+        }
+
+    def sync_timezone(self, tz_id: str, *, country_code: str = "") -> dict[str, Any]:
+        del country_code
+        active = self.timezone.sync_timezone(tz_id)
+        return {"ok": True, "active_tz": active}
+
+    def restore_timezone(self) -> dict[str, Any]:
+        restored = self.timezone.restore_timezone()
+        return {"ok": True, "restored_tz": restored}
+
+    def set_hosts_blocker(self, enabled: bool) -> dict[str, Any]:
+        if enabled:
+            count = self.hosts.enable()
+            return {"ok": True, "enabled": True, "domain_count": count}
+        self.hosts.disable()
+        return {"ok": True, "enabled": False}
+
+    def set_browser_policies(
+        self, enabled: bool, options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if enabled:
+            return self.browser_policies.enable(options)
+        return self.browser_policies.disable()
+
+    def set_dns_leak_guard(self, enabled: bool) -> dict[str, Any]:
+        del enabled
+        return {
+            "ok": False,
+            "supported": False,
+            "reason": (
+                "macOS has no OS-level SMHNR toggle; manage DNS routing via your VPN client "
+                "or pf kill switch and verify via `scutil --dns`."
+            ),
+        }
+
+    def set_location_guard(
+        self, enabled: bool, *, disable_auto_timezone: bool = False
+    ) -> dict[str, Any]:
+        del enabled, disable_auto_timezone
+        return {
+            "ok": False,
+            "supported": False,
+            "reason": (
+                "macOS CoreLocation is protected by SIP/TCC; adjust in "
+                "System Settings -> Privacy & Security -> Location Services."
+            ),
+        }
+
+    def set_webrtc_udp_block(self, enabled: bool) -> dict[str, Any]:
+        if enabled:
+            return self.firewall.enable_webrtc_block()
+        return self.firewall.disable_webrtc_block()
+
+    def set_ipv6_guard(
+        self,
+        enabled: bool,
+        *,
+        allow_tunneled_v6: bool = True,
+        vpn_interface: str | int | None = None,
+    ) -> dict[str, Any]:
+        if enabled:
+            self._last_v6_kwargs = {
+                "allow_tunneled_v6": allow_tunneled_v6,
+                "vpn_interface": vpn_interface,
+            }
+            return self.firewall.enable_ipv6_guard(
+                allow_tunneled_v6=allow_tunneled_v6,
+                vpn_interface=vpn_interface,
+            )
+        return self.firewall.disable_ipv6_guard()
+
+    def set_kill_switch(
+        self,
+        enabled: bool,
+        *,
+        lan_exclusion: bool = True,
+        vpn_interface: str | int | None = None,
+        vpn_app_paths: list[str] | None = None,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        mode: str = "tunnel",
+    ) -> dict[str, Any]:
+        del vpn_app_paths
+        if enabled:
+            self._last_ks_kwargs = {
+                "lan_exclusion": lan_exclusion,
+                "vpn_interface": vpn_interface,
+                "lan_mdns_allow": lan_mdns_allow,
+                "custom_lan_cidrs": list(custom_lan_cidrs or ()),
+                "mode": mode,
+            }
+            return self.firewall.enable_kill_switch(**self._last_ks_kwargs)
+        return self.firewall.disable_kill_switch()
+
+    def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
+        return self.pause_manager.pause(duration_sec=duration_sec)
+
+    def resume_network_layers(self) -> dict[str, Any]:
+        return self.pause_manager.resume()
+
+    def flush_dns(self) -> dict[str, Any]:
+        return {"ok": self.dns.flush_dns()}
+
+    def reconcile_on_startup(self) -> dict[str, Any]:
+        """Boot/daemon-start crash recovery: flush stale pf anchors & tokens, clear dirty tx."""
+        actions: list[str] = []
+        try:
+            dirty = self.store.get_dirty_transaction()
+        except StateCorruptionError as exc:
+            logger.warning("Corrupt macOS state quarantined during startup: %s", exc)
+            self.firewall.cleanup_orphaned_anchors()
+            actions.append("quarantined_corrupt_state_and_flushed_pf")
+            return {"ok": True, "actions": actions}
+
+        if dirty is not None:
+            logger.warning("Found interrupted macOS transaction on startup: %s", dirty)
+            self.firewall.cleanup_orphaned_anchors()
+            self.store.commit_transaction()
+            actions.append(f"cleaned_dirty_tx:{dirty.get('name', 'unknown')}")
+
+        if (
+            self.store.get_subsystem("kill_switch") is not None
+            and not self.firewall.kill_switch_active
+        ):
+            self.firewall.disable_kill_switch()
+            actions.append("flushed_stale_kill_switch_anchor")
+        if (
+            self.store.get_subsystem("ipv6_guard") is not None
+            and not self.firewall.ipv6_guard_active
+        ):
+            self.firewall.disable_ipv6_guard()
+            actions.append("flushed_stale_ipv6_anchor")
+        if (
+            self.store.get_subsystem("webrtc_firewall") is not None
+            and not self.firewall.webrtc_block_active
+        ):
+            self.firewall.disable_webrtc_block()
+            actions.append("flushed_stale_webrtc_anchor")
+        if self.store.get_subsystem("pf_token") is not None and not (
+            self.firewall.kill_switch_active
+            or self.firewall.ipv6_guard_active
+            or self.firewall.webrtc_block_active
+        ):
+            self.firewall.cleanup_orphaned_anchors()
+            actions.append("released_orphaned_pf_token")
+
+        pause_until = self.store.get_pause_until()
+        if pause_until:
+            try:
+                expiry = datetime.fromisoformat(pause_until)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=UTC)
+                remaining = int((expiry - datetime.now(UTC)).total_seconds())
+                if remaining <= 0:
+                    self.resume_network_layers()
+                    actions.append("resumed_expired_pause")
+                else:
+                    self.pause_manager.pause(duration_sec=max(60, min(7200, remaining)))
+                    actions.append(f"rescheduled_pause:{remaining}s")
+            except (ValueError, RuntimeError):
+                self.store.set_pause_until(None)
+                actions.append("cleared_invalid_pause")
+        return {"ok": True, "actions": actions}
+
+    def restore_all_defaults(self) -> dict[str, Any]:
+        notes: list[str] = []
+        errors: list[str] = []
+        try:
+            self.store.begin_transaction("restore_all_defaults")
+        except StateCorruptionError as exc:
+            notes.append(f"Quarantined corrupt state ({exc.quarantine_path.name})")
+            self.store.begin_transaction("restore_all_defaults")
+        self.pause_manager.stop()
+        self.store.set_pause_until(None)
+        self.store.clear_after_restore("pause")
+        self.store.clear_after_restore("pause_fw_kwargs")
+
+        for label, fn in (
+            ("pf Kill Switch anchor flushed", self.firewall.disable_kill_switch),
+            ("pf IPv6 guard anchor flushed", self.firewall.disable_ipv6_guard),
+            ("pf WebRTC anchor flushed", self.firewall.disable_webrtc_block),
+            ("Browser plist policies restored", self.browser_policies.disable),
+            ("Hosts cleared", self.hosts.disable),
+        ):
+            try:
+                fn()
+                notes.append(label)
+            except Exception as exc:
+                errors.append(f"{label}: {exc}")
+
+        try:
+            restored_tz = self.timezone.restore_timezone()
+            if restored_tz:
+                notes.append(f"TZ={restored_tz}")
+        except Exception as exc:
+            errors.append(f"TZ: {exc}")
+
+        self.store.commit_transaction()
+        return {"ok": not errors, "notes": notes, "errors": errors}
+
+
+def create_macos_platform_backend(*, prefer_service: bool = True) -> tuple[PlatformBackend, str]:
+    """Select macOS LaunchDaemon UDS client if listening, otherwise local elevated backend."""
+    if prefer_service and is_macos_daemon_available():
+        return MacosUdsClient(), "service"
+    return MacosPlatformBackend(), "local"

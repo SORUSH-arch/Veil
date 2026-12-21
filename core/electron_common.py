@@ -27,7 +27,7 @@ KNOWN_ELECTRON_APPS_MACOS: dict[str, tuple[str, ...]] = {
     "Claude": ("Claude",),
     "Discord": ("Discord",),
     "Slack": ("Slack",),
-    "VS Code": ("Code", "Electron"),
+    "VS Code": ("Code",),
 }
 
 
