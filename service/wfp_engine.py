@@ -74,9 +74,9 @@ FWP_MATCH_EQUAL = 0
 FWP_UINT8 = 1
 FWP_UINT16 = 2
 FWP_UINT64 = 4
-FWP_BYTE_BLOB_TYPE = 13
-FWP_V4_ADDR_MASK = 16
-FWP_V6_ADDR_MASK = 17
+FWP_BYTE_BLOB_TYPE = 12
+FWP_V4_ADDR_MASK = 0x100
+FWP_V6_ADDR_MASK = 0x101
 FWP_E_ALREADY_EXISTS = 0x80320009
 IPPROTO_NUMBERS: dict[str, int] = {"ICMP": 1, "TCP": 6, "UDP": 17, "ICMPV6": 58}
 
@@ -542,6 +542,13 @@ class _FWPM_FILTER_CONDITION0(ctypes.Structure):
     ]
 
 
+class _FWPM_FILTER_CONTEXT_UNION(ctypes.Union):
+    _fields_ = [
+        ("rawContext", ctypes.c_uint64),
+        ("providerContextKey", _GUID),
+    ]
+
+
 class _FWPM_FILTER0(ctypes.Structure):
     _fields_ = [
         ("filterKey", _GUID),
@@ -555,7 +562,7 @@ class _FWPM_FILTER0(ctypes.Structure):
         ("numFilterConditions", ctypes.c_uint32),
         ("filterCondition", ctypes.POINTER(_FWPM_FILTER_CONDITION0)),
         ("action", _FWPM_ACTION0),
-        ("rawContext", ctypes.c_uint64),
+        ("context", _FWPM_FILTER_CONTEXT_UNION),
         ("reserved", ctypes.POINTER(_GUID)),
         ("filterId", ctypes.c_uint64),
         ("effectiveWeight", _FWP_VALUE0),

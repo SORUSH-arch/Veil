@@ -247,3 +247,39 @@ def test_win32_wfp_driver_sets_uint32_restypes_and_handles_already_exists() -> N
     drv = wfp_engine.Win32WFPDriver(fwpuclnt=_FakeFwpuclnt())
     # Must tolerate unsigned FWP_E_ALREADY_EXISTS (0x80320009) without raising
     drv.install_sublayer(1, wfp_engine.VEIL_WFP_SUBLAYER_GUID, "Veil Test Sublayer")
+
+
+def test_wfp_data_types_and_x64_struct_layouts_match_windows_sdk() -> None:
+    import ctypes
+
+    # Exact fwptypes.h FWP_DATA_TYPE enum values (prevent FWP_SID / TOKEN / UNICODE mismatch).
+    assert wfp_engine.FWP_UINT8 == 1
+    assert wfp_engine.FWP_UINT16 == 2
+    assert wfp_engine.FWP_UINT64 == 4
+    assert wfp_engine.FWP_BYTE_BLOB_TYPE == 12
+    assert wfp_engine.FWP_V4_ADDR_MASK == 0x100
+    assert wfp_engine.FWP_V6_ADDR_MASK == 0x101
+
+    assert wfp_engine.FWP_ACTION_BLOCK == 0x00001001
+    assert wfp_engine.FWP_ACTION_PERMIT == 0x00001002
+    assert wfp_engine.FWP_MATCH_EQUAL == 0
+    assert wfp_engine.FWPM_SESSION_FLAG_DYNAMIC == 0x00000001
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(wfp_engine._GUID) == 16
+        assert ctypes.sizeof(wfp_engine._FWPM_SESSION0) == 72
+        assert ctypes.sizeof(wfp_engine._FWPM_SUBLAYER0) == 72
+        assert ctypes.sizeof(wfp_engine._FWPM_ACTION0) == 20
+        assert ctypes.sizeof(wfp_engine._FWPM_FILTER_CONDITION0) == 40
+        assert ctypes.sizeof(wfp_engine._FWP_VALUE0) == 16
+        assert ctypes.sizeof(wfp_engine._FWP_BYTE_BLOB) == 16
+        assert ctypes.sizeof(wfp_engine._FWP_V4_ADDR_AND_MASK) == 8
+        assert ctypes.sizeof(wfp_engine._FWP_V6_ADDR_AND_MASK) == 17
+
+        # FWPM_FILTER0 includes union { UINT64 rawContext; GUID providerContextKey; } (16 bytes).
+        assert ctypes.sizeof(wfp_engine._FWPM_FILTER0) == 200
+        assert wfp_engine._FWPM_FILTER0.context.offset == 152
+        assert wfp_engine._FWPM_FILTER0.context.size == 16
+        assert wfp_engine._FWPM_FILTER0.reserved.offset == 168
+        assert wfp_engine._FWPM_FILTER0.filterId.offset == 176
+        assert wfp_engine._FWPM_FILTER0.effectiveWeight.offset == 184
