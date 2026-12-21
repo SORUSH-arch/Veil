@@ -1,0 +1,37 @@
+[Unit]
+Description=Veil Privileged Privacy Daemon
+Documentation=https://github.com/veil-privacy/veil
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/veil/veil-daemon --run-console
+# Crash-only firewall cleanup (fallback on kernels without nftables flags owner);
+# normal stop/restart/upgrade/reboot preserves persistent hosts, policies, and timezone.
+ExecStopPost=-/bin/sh -c '[ "${SERVICE_RESULT:-}" != "success" ] && /opt/veil/veil-daemon --cleanup-firewall || true'
+Restart=on-failure
+RestartSec=3
+
+# Dedicated root-owned runtime (/run/veil) and privileged state (/var/lib/veil)
+RuntimeDirectory=veil
+RuntimeDirectoryMode=0755
+StateDirectory=veil
+StateDirectoryMode=0700
+
+# Least-privilege capability bounding for nftables, timedatectl/localtime, /etc atomic writes, and dnsmasq HUP
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_TIME CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL
+NoNewPrivileges=yes
+
+# Filesystem & kernel hardening (/etc writable for atomic /etc/hosts, /etc/localtime, browser policies)
+ProtectSystem=strict
+ReadWritePaths=/var/lib/veil /run/veil /etc
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

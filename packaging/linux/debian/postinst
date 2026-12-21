@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if [ -L /var/lib/veil ]; then
+        echo "Error: Refusing symlinked /var/lib/veil" >&2
+        exit 1
+    fi
+    mkdir -p /var/lib/veil
+    chown root:root /var/lib/veil
+    chmod 0700 /var/lib/veil
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        if [ -z "${2:-}" ]; then
+            systemctl enable --now veil-daemon.service || true
+        else
+            systemctl try-restart veil-daemon.service || true
+        fi
+    fi
+fi
+
+exit 0

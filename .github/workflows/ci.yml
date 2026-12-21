@@ -1,0 +1,200 @@
+name: Veil Cross-OS CI
+
+on:
+  push:
+    branches:
+      - main
+      - upgrade/veil-v2
+      - port/linux-macos
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veil-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --frozen --python 3.12
+
+      - name: Lint & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Static type check (mypy)
+        run: uv run mypy core service backends ui main.py scripts
+
+      - name: Run full Windows v2 & cross-OS test suite (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -v
+
+      - name: Validate packaging & ruleset invariants
+        run: uv run python scripts/validate_packaging.py
+
+      - name: Build Windows --onedir release & smoke-test VeilService CLI
+        run: |
+          uv run python scripts/build_release.py
+          .\dist\Veil\VeilService.exe --help
+
+  linux:
+    name: Linux (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt offscreen & Linux validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0 nftables
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --frozen --python 3.12
+
+      - name: Lint & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Static type check (mypy — cross-OS & Linux)
+        run: >
+          uv run mypy
+          --exclude '(^|[\\/])(backends[\\/]windows|core[\\/](win_.*|(browser_policies|sys_utils|single_instance|user_startup|electron_apps|ipc_client|backend|hosts_blocker|net_events)\.py$)|service[\\/](security|wfp_engine|pipe_server|veil_service)\.py$)'
+          core service backends ui main.py scripts
+
+      - name: Run cross-OS & mocked Linux test suite (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -v
+
+      - name: Validate packaging, shell scripts, and nftables dry-run syntax
+        run: |
+          uv run python scripts/validate_packaging.py
+          sh -n packaging/linux/debian/prerm packaging/linux/debian/postinst packaging/linux/debian/postrm packaging/linux/build_deb.sh
+          uv run python - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          from backends.linux.firewall import (
+              build_ipv6_guard_nft_script,
+              build_kill_switch_nft_script,
+              build_webrtc_block_nft_script,
+          )
+          scripts = {
+              "ks.nft": build_kill_switch_nft_script(
+                  vpn_interface="lo",
+                  lan_exclusion=True,
+                  lan_mdns_allow=True,
+                  custom_lan_cidrs=["192.168.50.0/24"],
+                  use_owner_flag=False,
+              ),
+              "v6.nft": build_ipv6_guard_nft_script(
+                  vpn_interface="lo",
+                  allow_tunneled_v6=True,
+                  use_owner_flag=False,
+              ),
+              "webrtc.nft": build_webrtc_block_nft_script(use_owner_flag=False),
+          }
+          with tempfile.TemporaryDirectory() as td:
+              for name, body in scripts.items():
+                  p = Path(td) / name
+                  p.write_text(body, encoding="utf-8")
+                  subprocess.run(["sudo", "nft", "-c", "-f", str(p)], check=True)
+          PY
+
+      - name: Build Linux PyInstaller bundle & smoke-test veil-daemon CLI + imports
+        run: |
+          uv run pyinstaller packaging/linux/VeilLinux.spec --noconfirm --clean
+          ./dist/VeilLinux/veil-daemon --help
+          ./dist/VeilLinux/veil-daemon --check-imports
+
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python 3.12 environment
+        run: uv sync --frozen --python 3.12
+
+      - name: Lint & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Static type check (mypy — cross-OS & macOS)
+        run: >
+          uv run mypy
+          --exclude '(^|[\\/])(backends[\\/]windows|core[\\/](win_.*|(browser_policies|sys_utils|single_instance|user_startup|electron_apps|ipc_client|backend|hosts_blocker|net_events)\.py$)|service[\\/](security|wfp_engine|pipe_server|veil_service)\.py$)'
+          core service backends ui main.py scripts
+
+      - name: Run cross-OS & mocked macOS test suite (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -v
+
+      - name: Validate packaging, shell scripts, and macOS plists
+        run: |
+          uv run python scripts/validate_packaging.py
+          plutil -lint packaging/macos/*.plist
+          sh -n packaging/macos/scripts/preinstall packaging/macos/scripts/postinstall packaging/macos/build_pkg.sh packaging/macos/uninstall.sh
+
+      - name: Dry-run pfctl syntax validation on each generated pf anchor ruleset
+        run: |
+          uv run python - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          from backends.macos.firewall import (
+              build_ipv6_guard_pf_rules,
+              build_kill_switch_pf_rules,
+              build_webrtc_block_pf_rules,
+          )
+          anchors = {
+              "killswitch.pf": build_kill_switch_pf_rules(
+                  vpn_interface="utun3",
+                  lan_exclusion=True,
+                  lan_mdns_allow=True,
+                  custom_lan_cidrs=["192.168.50.0/24"],
+                  vpn_endpoints=["198.51.100.10"],
+              ),
+              "ipv6.pf": build_ipv6_guard_pf_rules(
+                  vpn_interface="utun3", allow_tunneled_v6=True
+              ),
+              "webrtc.pf": build_webrtc_block_pf_rules(),
+          }
+          with tempfile.TemporaryDirectory() as td:
+              for name, rules in anchors.items():
+                  p = Path(td) / name
+                  p.write_text(rules, encoding="utf-8")
+                  subprocess.run(["sudo", "/sbin/pfctl", "-nvf", str(p)], check=True)
+          PY
+
+      - name: Build macOS .app + veil-daemon PyInstaller bundle & smoke-test CLI + imports
+        run: |
+          uv run pyinstaller packaging/macos/VeilMac.spec --noconfirm --clean
+          ./dist/veil-daemon/veil-daemon --help
+          ./dist/veil-daemon/veil-daemon --check-imports

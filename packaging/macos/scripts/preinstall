@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+SUPPORT_DIR="/Library/Application Support/Veil"
+BIN_DIR="$SUPPORT_DIR/bin"
+
+# Stop running LaunchDaemon before package payload replaces mapped Mach-O binaries.
+launchctl bootout system/com.veil.daemon >/dev/null 2>&1 || true
+
+# Guard against symlink attacks and clear stale _internal binaries on upgrade.
+if [ -L "$SUPPORT_DIR" ] || [ -L "$BIN_DIR" ]; then
+    echo "Error: Refusing symlinked Veil support directory." >&2
+    exit 1
+fi
+if [ -d "$BIN_DIR" ]; then
+    rm -rf "$BIN_DIR"
+fi
+
+exit 0

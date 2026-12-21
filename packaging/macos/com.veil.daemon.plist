@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.veil.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/Veil/bin/veil-daemon</string>
+        <string>--run-console</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/veil-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/veil-daemon.err.log</string>
+    <key>Umask</key>
+    <integer>18</integer>
+</dict>
+</plist>

@@ -16,6 +16,8 @@ COMMON_EXCLUDES = [
     "respx",
     "mypy",
     "ruff",
+    "backends.linux",
+    "backends.macos",
 ]
 
 QT_EXCLUDES = [
@@ -122,7 +124,9 @@ shared_datas = [
 ]
 shared_datas += collect_data_files("tzdata")
 
-tray_hiddenimports = ["socksio"] + collect_submodules("websockets")
+tray_hiddenimports = (
+    ["socksio"] + collect_submodules("backends.windows") + collect_submodules("websockets")
+)
 
 a_tray = Analysis(
     ["main.py"],

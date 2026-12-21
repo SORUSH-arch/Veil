@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Veil
+GenericName=System Privacy Shield
+Comment=Cross-platform VPN timezone, DNS, firewall, and browser privacy shield
+Exec=/opt/veil/veil-tray
+Icon=veil
+Terminal=false
+Categories=Network;Security;Utility;
+StartupNotify=true
+X-GNOME-UsesNotifications=true

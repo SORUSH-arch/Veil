@@ -28,6 +28,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Restore all Veil-managed OS state offline and exit.",
     )
     mode.add_argument(
+        "--cleanup-firewall",
+        action="store_true",
+        help="Remove only Veil-managed firewall tables/anchors after an abnormal daemon exit.",
+    )
+    mode.add_argument(
+        "--check-imports",
+        action="store_true",
+        help="Verify daemon backend & IPC imports without touching host OS state and exit.",
+    )
+    mode.add_argument(
         "--run-console",
         action="store_true",
         help="Run the privileged IPC server in the foreground.",
@@ -54,6 +64,26 @@ def run_posix_emergency_restore(backend: Any) -> int:
     return 0 if not errors else 1
 
 
+def run_posix_firewall_cleanup(backend: Any) -> int:
+    """Remove only Veil-managed firewall rules after a crash (preserves persistent policies)."""
+    errors: list[str] = []
+    for label, fn in (
+        ("kill_switch", backend.firewall.disable_kill_switch),
+        ("ipv6_guard", backend.firewall.disable_ipv6_guard),
+        ("webrtc_block", backend.firewall.disable_webrtc_block),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+    if errors:
+        for err in errors:
+            print(f"  [ERR] {err}", file=sys.stderr)
+        return 1
+    print("Veil crash firewall cleanup completed.")
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -73,6 +103,14 @@ def main(
 
     plat = (platform or sys.platform).lower()
     if plat.startswith("win"):
+        if ns.check_imports:
+            if sys.platform == "win32":
+                from service import veil_service
+
+                _ = veil_service
+                print("OK (windows)")
+                return 0
+            raise RuntimeError("Windows SCM daemon is only supported on Windows.")
         if sys.platform == "win32" and backend_override is None:
             from service import veil_service
 
@@ -84,7 +122,14 @@ def main(
         print("Error: --socket must be an absolute path.", file=sys.stderr)
         return 2
 
-    if plat == "darwin" or plat == "macos":
+    if plat in ("darwin", "macos"):
+        if ns.check_imports:
+            from backends.macos.backend import MacosPlatformBackend
+            from backends.macos.ipc import MacosUdsServer
+
+            _ = (MacosPlatformBackend, MacosUdsServer)
+            print("OK (macos)")
+            return 0
         if backend_override is not None:
             backend = backend_override
         else:
@@ -93,12 +138,21 @@ def main(
             backend = MacosPlatformBackend()
         if ns.emergency_restore:
             return run_posix_emergency_restore(backend)
+        if ns.cleanup_firewall:
+            return run_posix_firewall_cleanup(backend)
         from backends.macos.ipc import MacosUdsServer
 
         sock_path = Path(ns.socket) if ns.socket else None
         backend.reconcile_on_startup()
         server: Any = MacosUdsServer(backend, socket_path=sock_path)
     else:
+        if ns.check_imports:
+            from backends.linux.backend import LinuxPlatformBackend
+            from backends.linux.ipc import LinuxUdsServer
+
+            _ = (LinuxPlatformBackend, LinuxUdsServer)
+            print("OK (linux)")
+            return 0
         if backend_override is not None:
             backend = backend_override
         else:
@@ -107,6 +161,8 @@ def main(
             backend = LinuxPlatformBackend()
         if ns.emergency_restore:
             return run_posix_emergency_restore(backend)
+        if ns.cleanup_firewall:
+            return run_posix_firewall_cleanup(backend)
         from backends.linux.ipc import LinuxUdsServer
 
         sock_path = Path(ns.socket) if ns.socket else None

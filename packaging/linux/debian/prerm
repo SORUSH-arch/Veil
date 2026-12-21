@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl stop veil-daemon.service || true
+            systemctl disable veil-daemon.service || true
+        fi
+        if [ -x /opt/veil/veil-daemon ]; then
+            /opt/veil/veil-daemon --emergency-restore || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            systemctl stop veil-daemon.service || true
+        fi
+        ;;
+esac
+
+exit 0

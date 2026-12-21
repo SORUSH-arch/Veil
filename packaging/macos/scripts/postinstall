@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+SUPPORT_DIR="/Library/Application Support/Veil"
+BIN_DIR="$SUPPORT_DIR/bin"
+PLIST_PATH="/Library/LaunchDaemons/com.veil.daemon.plist"
+
+for target in "$SUPPORT_DIR" "$BIN_DIR" "$PLIST_PATH"; do
+    if [ -L "$target" ]; then
+        echo "Error: Refusing symlink at $target" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$SUPPORT_DIR" "$BIN_DIR"
+chown root:wheel "$SUPPORT_DIR"
+chmod 0700 "$SUPPORT_DIR"
+chown -hR root:wheel "$BIN_DIR"
+chmod 0755 "$BIN_DIR"
+if [ -f "$BIN_DIR/veil-daemon" ]; then
+    chmod 0755 "$BIN_DIR/veil-daemon"
+fi
+if [ -f "$BIN_DIR/uninstall.sh" ]; then
+    chmod 0755 "$BIN_DIR/uninstall.sh"
+fi
+
+if [ -f "$PLIST_PATH" ]; then
+    chown root:wheel "$PLIST_PATH"
+    chmod 0644 "$PLIST_PATH"
+    launchctl bootout system/com.veil.daemon >/dev/null 2>&1 || true
+    launchctl enable system/com.veil.daemon >/dev/null 2>&1 || true
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        if launchctl bootstrap system "$PLIST_PATH" >/dev/null 2>&1; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+fi
+
+exit 0
