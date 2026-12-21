@@ -22,7 +22,7 @@ PrivilegesRequired=admin
 OutputDir=..\dist\installer
 OutputBaseFilename=Veil-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\veil.ico
-UninstallDisplayIcon={app}\{#MyAppTrayExe}
+UninstallDisplayIcon={app}\veil_v2.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -38,10 +38,11 @@ Name: "autostart"; Description: "Start Veil Tray automatically at Windows logon 
 
 [Files]
 Source: "..\dist\Veil\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\assets\veil.ico"; DestDir: "{app}"; DestName: "veil_v2.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\{#MyAppTrayExe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\{#MyAppTrayExe}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\veil_v2.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppTrayExe}"; IconFilename: "{app}\veil_v2.ico"; Tasks: desktopicon
 
 [Registry]
 ; Unprivileged per-user startup entry (never /RL HIGHEST scheduled task)

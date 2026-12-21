@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 import httpx
 
 APP_VERSION = "2.0.0"
+DEFAULT_UPDATE_FEED_URL = "https://api.github.com/repos/SORUSH-arch/Veil/releases/latest"
+RELEASES_PAGE_URL = "https://github.com/SORUSH-arch/Veil/releases"
 MAX_UPDATE_MANIFEST_BYTES = 65_536
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 

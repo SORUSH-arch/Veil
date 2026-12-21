@@ -768,6 +768,43 @@ def test_audit_regressions_proxy_validation_tz_iana_sync_and_zero_layer_banner(
         win.shutdown_and_quit(restore_defaults=False)
 
 
+def test_check_for_updates_button_notify_only_flow(
+    qtbot: Any,
+    veil_window: tuple[VeilMainWindow, _FakePrivilegedBackend],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Check for Updates button handles update-available without auto-executing anything."""
+    win, _backend = veil_window
+    opened_urls: list[str] = []
+
+    monkeypatch.setattr(
+        mw_mod,
+        "check_for_updates",
+        lambda _url, current_version="2.0.0": {
+            "current_version": current_version,
+            "latest_version": "2.1.0",
+            "update_available": True,
+            "release_url": "https://github.com/SORUSH-arch/Veil/releases/tag/v2.1.0",
+            "sha256_url": "",
+        },
+    )
+    monkeypatch.setattr(
+        mw_mod.QMessageBox,
+        "exec",
+        lambda _self: QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        mw_mod.QDesktopServices,
+        "openUrl",
+        staticmethod(lambda qurl: opened_urls.append(qurl.toString()) or True),
+    )
+
+    win.check_updates_btn.click()
+    qtbot.waitUntil(lambda: len(opened_urls) == 1, timeout=3000)
+    assert opened_urls == ["https://github.com/SORUSH-arch/Veil/releases/tag/v2.1.0"]
+    assert win.check_updates_btn.isEnabled() is True
+
+
 def test_theme_adaptive_stylesheets_for_all_platforms() -> None:
     expected_fonts = {
         "windows": "Segoe UI",

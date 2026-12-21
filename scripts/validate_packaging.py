@@ -324,6 +324,27 @@ def validate_ci_workflow(root: Path = ROOT) -> list[str]:
     ):
         if required not in text:
             errors.append(f"ci.yml missing required entry: {required!r}")
+
+    rel_path = root / ".github" / "workflows" / "release.yml"
+    if not rel_path.is_file():
+        errors.append(f"Missing Release workflow: {rel_path}")
+    else:
+        rtext = rel_path.read_text(encoding="utf-8")
+        if "\t" in rtext:
+            errors.append("release.yml contains tab characters")
+        for req in (
+            "windows-latest",
+            "ubuntu-latest",
+            "macos-latest",
+            "contents: read",
+            "contents: write",
+            "scripts/build_release.py",
+            "packaging/linux/build_deb.sh",
+            "packaging/macos/build_pkg.sh",
+            "gh release create",
+        ):
+            if req not in rtext:
+                errors.append(f"release.yml missing required entry: {req!r}")
     return errors
 
 

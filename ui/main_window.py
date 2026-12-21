@@ -9,8 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeyEvent
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -48,7 +48,12 @@ from core.tz_data import (
     is_valid_iana_tz,
     windows_tz_to_sample_iana,
 )
-from core.updater import APP_VERSION
+from core.updater import (
+    APP_VERSION,
+    DEFAULT_UPDATE_FEED_URL,
+    RELEASES_PAGE_URL,
+    check_for_updates,
+)
 from ui.activity_log import ActivityLogPanel
 from ui.icons import make_tray_state_icon
 from ui.theme import apply_platform_theme, is_dark_color_scheme
@@ -551,10 +556,13 @@ class VeilMainWindow(QWidget):
         self.export_cfg_btn.clicked.connect(self._on_export_config)
         self.import_cfg_btn = QPushButton("Import Config...", cfg_box)
         self.import_cfg_btn.clicked.connect(self._on_import_config)
+        self.check_updates_btn = QPushButton("Check for Updates", cfg_box)
+        self.check_updates_btn.clicked.connect(self._on_check_for_updates)
         self.export_mobileconfig_btn = QPushButton("Export .mobileconfig...", cfg_box)
         self.export_mobileconfig_btn.clicked.connect(self._on_export_mobileconfig)
         cfg_row.addWidget(self.export_cfg_btn)
         cfg_row.addWidget(self.import_cfg_btn)
+        cfg_row.addWidget(self.check_updates_btn)
         if self.capabilities.os_name == "macos":
             cfg_row.addWidget(self.export_mobileconfig_btn)
         else:
@@ -1653,6 +1661,56 @@ class VeilMainWindow(QWidget):
                 self.activity_log.append_event("INFO", f"Imported config from {src}.")
             except Exception as exc:
                 self.error_banner.show_error(f"Config import failed: {exc}", show_retry=False)
+
+    def _on_check_for_updates(self) -> None:
+        """Check GitHub Releases asynchronously (notify-only; never auto-executes binaries)."""
+        if not self.check_updates_btn.isEnabled():
+            return
+        self.check_updates_btn.setEnabled(False)
+        self.check_updates_btn.setText("Checking...")
+
+        def _check() -> dict[str, Any]:
+            return check_for_updates(DEFAULT_UPDATE_FEED_URL, current_version=APP_VERSION)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.check_updates_btn.setEnabled(True)
+            self.check_updates_btn.setText("Check for Updates")
+            if err is not None or not isinstance(res, dict):
+                self.error_banner.show_error(f"Update check failed: {err}", show_retry=False)
+                self.activity_log.append_event("WARN", f"Update check failed: {err}")
+                return
+            latest = str(res.get("latest_version") or APP_VERSION)
+            current = str(res.get("current_version") or APP_VERSION)
+            if res.get("update_available"):
+                url = str(res.get("release_url") or RELEASES_PAGE_URL)
+                self.activity_log.append_event(
+                    "INFO", f"New Veil release available: v{latest} (current v{current})."
+                )
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setWindowTitle("Veil Update Available")
+                box.setTextFormat(Qt.TextFormat.PlainText)
+                box.setText(
+                    f"Veil v{latest} is available (installed: v{current}).\n\n"
+                    "Open the official GitHub Releases page in your browser?"
+                )
+                box.setStandardButtons(
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                )
+                box.setDefaultButton(QMessageBox.StandardButton.Yes)
+                if box.exec() == QMessageBox.StandardButton.Yes and url.startswith("https://"):
+                    QDesktopServices.openUrl(QUrl(url))
+            else:
+                self.activity_log.append_event("INFO", f"Veil v{current} is up to date.")
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setWindowTitle("Veil Updates")
+                box.setTextFormat(Qt.TextFormat.PlainText)
+                box.setText(f"Veil v{current} is up to date (latest: v{latest}).")
+                box.setStandardButtons(QMessageBox.StandardButton.Ok)
+                box.exec()
+
+        self._run_bg_op(_check, _done)
 
     def _on_export_mobileconfig(self) -> None:
         dest, _ = QFileDialog.getSaveFileName(
