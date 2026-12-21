@@ -137,8 +137,8 @@ class VeilMainWindow(QWidget):
         self.setWindowTitle(f"Veil — System Privacy Shield v{APP_VERSION}")
         if self.app_icon and not self.app_icon.isNull():
             self.setWindowIcon(self.app_icon)
-        self.setMinimumSize(540, 640)
-        self.resize(580, 740)
+        self.setMinimumSize(600, 680)
+        self.resize(650, 820)
 
         if backend is not None:
             self.backend: PrivilegedBackend = backend
@@ -240,6 +240,7 @@ class VeilMainWindow(QWidget):
     def _build_overview_tab(self) -> QScrollArea:
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget(scroll)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -324,7 +325,6 @@ class VeilMainWindow(QWidget):
         self.policy_chk.toggled.connect(self._on_policy_toggled)
         br_layout.addWidget(self.policy_chk)
 
-        pol_opts_row = QHBoxLayout()
         self.quic_disable_chk = QCheckBox("Disable Browser HTTP/3 (QUIC)", br_box)
         self.quic_disable_chk.setToolTip(
             "Disables QUIC in Chrome/Edge/Brave/Firefox only (never blocks UDP/443 in firewall)."
@@ -335,9 +335,8 @@ class VeilMainWindow(QWidget):
             "Aligns browser lookups with hosts file. Warning: plaintext DNS outside a full VPN."
         )
         self.doh_disable_chk.toggled.connect(self._on_policy_suboption_changed)
-        pol_opts_row.addWidget(self.quic_disable_chk)
-        pol_opts_row.addWidget(self.doh_disable_chk)
-        br_layout.addLayout(pol_opts_row)
+        br_layout.addWidget(self.quic_disable_chk)
+        br_layout.addWidget(self.doh_disable_chk)
 
         self.policy_status_lbl = plain_label("Policy state -> Checking...", parent=br_box)
         br_layout.addWidget(self.policy_status_lbl)
@@ -379,6 +378,7 @@ class VeilMainWindow(QWidget):
     def _build_advanced_tab(self) -> QScrollArea:
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget(scroll)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -722,7 +722,12 @@ class VeilMainWindow(QWidget):
         else:
             state = "protected"
             title = f"Protected ({active_layers} active layer{'s' if active_layers != 1 else ''})"
-            subtitle = "System privacy controls are active and verified."
+            coex = wfp.get("vpn_coexistence") or {}
+            if not wfp.get("kill_switch_active") and coex.get("conflict"):
+                mgr = coex.get("managed_by", "VPN")
+                subtitle = f"System privacy controls active. Kill switch managed by {mgr}."
+            else:
+                subtitle = "System privacy controls are active and verified."
             self.tray_pause_act.setText("Pause Protection (15 min)")
 
         self.shield_banner.set_state(state, title, subtitle, paused=self._pause_remaining_sec > 0)

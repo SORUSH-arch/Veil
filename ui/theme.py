@@ -57,6 +57,8 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
     return (
         f"QWidget {{ background-color: {bg}; color: {text}; "
         "font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 9.5pt; }}"
+        "QLabel, QCheckBox { background: transparent; }"
+        "QCheckBox { spacing: 6pt; }"
         f"QGroupBox {{ background-color: {surface}; border: 1px solid {border}; "
         "border-radius: 8px; margin-top: 10pt; padding: 10pt 8pt 8pt 8pt; font-weight: 600; }"
         f"QGroupBox::title {{ subcontrol-origin: margin; left: 10pt; padding: 0 4pt; "
@@ -74,11 +76,18 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
         f"border: 1.5px solid {accent}; outline: none; }}"
         f"QPushButton {{ background-color: {surface}; border: 1px solid {border}; "
         f"border-radius: 6px; padding: 5pt 10pt; color: {text}; }}"
+        f"QPushButton#healthPill {{ padding: 4pt 5pt; font-size: 9pt; }}"
         f"QPushButton:hover {{ background-color: {btn_hover}; }}"
+        f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
+        f"border: 1px solid {accent}; font-weight: 600; }}"
         f"QPushButton:disabled {{ color: {muted}; border-color: {border}; }}"
         f"QPushButton[primary='true'] {{ background-color: {accent}; color: #ffffff; "
         f"border: 1px solid {accent}; font-weight: 600; }}"
-        f"QScrollArea {{ border: none; background: transparent; }}"
+        "QScrollArea { border: none; background: transparent; }"
+        "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
+        f"QScrollBar::handle:vertical {{ background: {border}; border-radius: 4px; "
+        "min-height: 24px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
     )
 
 

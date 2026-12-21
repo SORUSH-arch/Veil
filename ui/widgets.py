@@ -92,13 +92,17 @@ class ParityRow(QFrame):
         self.exit_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.isp_lbl = plain_label("—", parent=self)
         self.vpn_tz_lbl = plain_label("VPN TZ: —", parent=self)
+        self.vpn_tz_lbl.setWordWrap(True)
         self.os_tz_lbl = plain_label("OS TZ: —", parent=self)
+        self.os_tz_lbl.setWordWrap(True)
 
         grid.addWidget(self.flag_lbl, 0, 0, 2, 1)
         grid.addWidget(self.exit_lbl, 0, 1, 1, 2)
         grid.addWidget(self.isp_lbl, 1, 1, 1, 2)
         grid.addWidget(self.vpn_tz_lbl, 2, 0, 1, 2)
         grid.addWidget(self.os_tz_lbl, 2, 2, 1, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
 
     def update_parity(
         self,
@@ -201,11 +205,15 @@ class HealthPillBar(QWidget):
 
         for idx, (key, title) in enumerate(self.PILL_KEYS):
             btn = QPushButton(f"○ {title}: Off", self)
+            btn.setObjectName("healthPill")
+            btn.setMinimumWidth(0)
             btn.setAccessibleName(f"{title} health status")
             btn.clicked.connect(lambda _checked=False, k=key: self._on_pill_clicked(k))
             self._pills[key] = btn
             self._states[key] = "off"
             grid.addWidget(btn, idx // 4, idx % 4)
+        for col in range(4):
+            grid.setColumnStretch(col, 1)
 
     def _on_pill_clicked(self, key: str) -> None:
         if self._states.get(key) in ("degraded", "failed"):
