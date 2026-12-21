@@ -36,15 +36,15 @@ class ShieldBanner(QFrame):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         row = QHBoxLayout(self)
-        row.setContentsMargins(10, 8, 10, 8)
+        row.setContentsMargins(10, 5, 10, 5)
         row.setSpacing(10)
 
         self.icon_lbl = QLabel(self)
-        self.icon_lbl.setFixedSize(28, 28)
+        self.icon_lbl.setFixedSize(26, 26)
         row.addWidget(self.icon_lbl)
 
         text_col = QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(1)
         self.title_lbl = plain_label("Initializing...", bold=True, parent=self)
         self.title_lbl.setStyleSheet("font-size: 11pt; font-weight: 700;")
         self.subtitle_lbl = plain_label("Probing system state...", parent=self)
@@ -82,9 +82,9 @@ class ParityRow(QFrame):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         grid = QGridLayout(self)
-        grid.setContentsMargins(10, 8, 10, 8)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(4)
+        grid.setContentsMargins(10, 5, 10, 5)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(2)
 
         self.flag_lbl = QLabel(self)
         self.flag_lbl.setPixmap(make_country_badge_pixmap("--"))
@@ -199,7 +199,7 @@ class HealthPillBar(QWidget):
         super().__init__(parent)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(6)
+        grid.setSpacing(4)
         self._pills: dict[str, QPushButton] = {}
         self._states: dict[str, str] = {}
 
@@ -242,6 +242,10 @@ class HealthPillBar(QWidget):
             btn.setText(label_override or f"○ {title}: Off")
             btn.setStyleSheet("")
             btn.setToolTip(f"{title} is off by user choice.")
+
+    def active_count(self) -> int:
+        """Return the number of health pills currently in the 'active' state."""
+        return sum(1 for state in self._states.values() if state == "active")
 
 
 class DiagnosticsDialog(QDialog):

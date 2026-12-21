@@ -137,8 +137,8 @@ class VeilMainWindow(QWidget):
         self.setWindowTitle(f"Veil — System Privacy Shield v{APP_VERSION}")
         if self.app_icon and not self.app_icon.isNull():
             self.setWindowIcon(self.app_icon)
-        self.setMinimumSize(600, 680)
-        self.resize(650, 820)
+        self.setMinimumSize(600, 660)
+        self.resize(660, 780)
 
         if backend is not None:
             self.backend: PrivilegedBackend = backend
@@ -203,8 +203,8 @@ class VeilMainWindow(QWidget):
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(6)
 
         # Preset strip
         preset_row = QHBoxLayout()
@@ -243,8 +243,8 @@ class VeilMainWindow(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget(scroll)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(5)
 
         self.shield_banner = ShieldBanner(container)
         self.shield_banner.resume_clicked.connect(self._on_resume_pause)
@@ -269,7 +269,8 @@ class VeilMainWindow(QWidget):
         # --- System-Wide Controls ---
         sys_box = QGroupBox("System-Wide Protection (All Apps && Browsers)", container)
         sys_layout = QVBoxLayout(sys_box)
-        sys_layout.setSpacing(6)
+        sys_layout.setContentsMargins(8, 6, 8, 6)
+        sys_layout.setSpacing(3)
 
         self.tz_chk = QCheckBox("Auto-sync Windows Timezone with VPN exit", sys_box)
         self.tz_chk.setAccessibleName("Auto sync Windows timezone")
@@ -317,7 +318,8 @@ class VeilMainWindow(QWidget):
             "Browser && App Controls (Chrome, Edge, Brave, Firefox, Electron)", container
         )
         br_layout = QVBoxLayout(br_box)
-        br_layout.setSpacing(6)
+        br_layout.setContentsMargins(8, 6, 8, 6)
+        br_layout.setSpacing(3)
 
         self.policy_chk = QCheckBox(
             "Enforce Browser Privacy Policies (WebRTC, Geo, Telemetry)", br_box
@@ -381,8 +383,8 @@ class VeilMainWindow(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         container = QWidget(scroll)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(5)
 
         proxy_box = QGroupBox("Local Proxy (Optional — Leave off for TUN VPN)", container)
         proxy_layout = QVBoxLayout(proxy_box)
@@ -544,7 +546,7 @@ class VeilMainWindow(QWidget):
             self.proxy_input.setText(self.config.proxy_url)
         self.custom_cidrs_input.setText(", ".join(self.config.custom_lan_cidrs))
         self.electron_apps_input.setText(", ".join(self.config.electron_apps))
-        self._update_preset_indicators(self.config.preset)
+        self._update_preset_indicators(self.detect_preset_state())
 
     def _update_preset_indicators(self, preset: str) -> None:
         self.std_preset_btn.blockSignals(True)
@@ -569,6 +571,10 @@ class VeilMainWindow(QWidget):
         is_standard = (
             self.tz_chk.isChecked()
             and not self.ks_chk.isChecked()
+            and not self.ipv6_chk.isChecked()
+            and not self.smhnr_chk.isChecked()
+            and not self.fw_chk.isChecked()
+            and not self.hosts_chk.isChecked()
             and not self.doh_disable_chk.isChecked()
             and not self.quic_disable_chk.isChecked()
         )
@@ -652,17 +658,6 @@ class VeilMainWindow(QWidget):
     def _refresh_overall_shield_ui(self) -> None:
         wfp = self.last_backend_status.get("wfp") or {}
         pol = self.last_backend_status.get("browser_policies") or {}
-        active_layers = sum(
-            [
-                bool(self.last_backend_status.get("webrtc_firewall")),
-                bool(self.last_backend_status.get("hosts_blocker")),
-                bool(self.last_backend_status.get("location_blocked")),
-                bool(self.last_backend_status.get("smhnr_disabled")),
-                bool(any(pol.values())),
-                bool(wfp.get("kill_switch_active")),
-                bool(wfp.get("ipv6_guard_active")),
-            ]
-        )
 
         # Update per-layer health pills (Active vs Off-by-choice vs Degraded).
         tz_ok = bool(
@@ -694,6 +689,10 @@ class VeilMainWindow(QWidget):
         self.health_pills.set_pill_state(
             "location", "active" if self.last_backend_status.get("location_blocked") else "off"
         )
+
+        # Keep banner layer count strictly aligned with active health pills.
+        active_layers = self.health_pills.active_count()
+        self._update_preset_indicators(self.detect_preset_state())
 
         # Determine top-level shield state.
         if self._pause_remaining_sec > 0:

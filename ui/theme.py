@@ -6,12 +6,25 @@ import ctypes
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory, QWidget
+
+from core.paths import resource_path
 
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
+
+
+def _accent_foreground_hex(accent_hex: str) -> tuple[str, str]:
+    """Return (text_hex, check_png_relpath) with high contrast against accent_hex."""
+    color = QColor(accent_hex)
+    if color.isValid():
+        # WCAG relative luminance approximation
+        lum = (0.299 * color.redF()) + (0.587 * color.greenF()) + (0.114 * color.blueF())
+        if lum > 0.62:
+            return "#0f172a", "assets/check_mark_dark.png"
+    return "#ffffff", "assets/check_mark.png"
 
 
 def is_dark_color_scheme() -> bool:
@@ -42,6 +55,7 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
         surface = "#1c222b"
         surface_alt = "#232b36"
         border = "#303a47"
+        cb_border = "#64748b"
         text = "#f1f5f9"
         muted = "#94a3b8"
         btn_hover = "#2c3645"
@@ -50,38 +64,56 @@ def build_adaptive_stylesheet(*, dark: bool, accent: str) -> str:
         surface = "#ffffff"
         surface_alt = "#f8fafc"
         border = "#d1d5db"
+        cb_border = "#6b7280"
         text = "#111827"
         muted = "#4b5563"
         btn_hover = "#e5e7eb"
 
+    accent_fg, check_rel = _accent_foreground_hex(accent)
+    check_path = resource_path(check_rel)
+    check_url_rule = f'image: url("{check_path.as_posix()}");' if check_path.is_file() else ""
+
     return (
         f"QWidget {{ background-color: {bg}; color: {text}; "
-        "font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 9.5pt; }}"
+        "font-family: 'Segoe UI Variable', 'Segoe UI', sans-serif; font-size: 9.5pt; }"
         "QLabel, QCheckBox { background: transparent; }"
-        "QCheckBox { spacing: 6pt; }"
+        "QCheckBox { spacing: 6pt; padding: 1pt 0pt; }"
+        f"QCheckBox::indicator {{ width: 15px; height: 15px; border: 1.5px solid {cb_border}; "
+        f"border-radius: 3px; background-color: {surface_alt}; }}"
+        f"QCheckBox::indicator:hover {{ border-color: {accent}; }}"
+        f"QCheckBox::indicator:checked {{ background-color: {accent}; "
+        f"border: 1.5px solid {accent}; {check_url_rule} }}"
+        f"QCheckBox::indicator:checked:hover {{ background-color: {accent}; "
+        f"border: 1.5px solid {text}; {check_url_rule} }}"
+        f"QCheckBox::indicator:disabled {{ border-color: {border}; "
+        f"background-color: {surface}; }}"
+        f"QCheckBox::indicator:checked:disabled {{ background-color: {muted}; "
+        f"border-color: {muted}; {check_url_rule} }}"
         f"QGroupBox {{ background-color: {surface}; border: 1px solid {border}; "
-        "border-radius: 8px; margin-top: 10pt; padding: 10pt 8pt 8pt 8pt; font-weight: 600; }"
+        "border-radius: 8px; margin-top: 8pt; padding: 7pt 8pt 5pt 8pt; font-weight: 600; }"
         f"QGroupBox::title {{ subcontrol-origin: margin; left: 10pt; padding: 0 4pt; "
         f"color: {accent}; background: transparent; }}"
         f"QTabWidget::pane {{ border: 1px solid {border}; border-radius: 8px; "
         f"background-color: {bg}; }}"
         f"QTabBar::tab {{ background-color: {surface}; color: {muted}; "
-        f"border: 1px solid {border}; padding: 5pt 12pt; border-top-left-radius: 6px; "
+        f"border: 1px solid {border}; padding: 3.5pt 11pt; border-top-left-radius: 6px; "
         "border-top-right-radius: 6px; margin-right: 2pt; }"
         f"QTabBar::tab:selected {{ background-color: {surface_alt}; color: {text}; "
         f"border-bottom: 2px solid {accent}; font-weight: 600; }}"
         f"QLineEdit, QComboBox, QPlainTextEdit {{ background-color: {surface_alt}; "
-        f"border: 1px solid {border}; border-radius: 6px; padding: 4pt 6pt; color: {text}; }}"
+        f"border: 1px solid {border}; border-radius: 6px; padding: 3.5pt 6pt; color: {text}; }}"
         f"QLineEdit:focus, QComboBox:focus, QPushButton:focus, QCheckBox:focus {{ "
         f"border: 1.5px solid {accent}; outline: none; }}"
         f"QPushButton {{ background-color: {surface}; border: 1px solid {border}; "
-        f"border-radius: 6px; padding: 5pt 10pt; color: {text}; }}"
-        f"QPushButton#healthPill {{ padding: 4pt 5pt; font-size: 9pt; }}"
+        f"border-radius: 6px; padding: 3.5pt 9pt; color: {text}; }}"
+        f"QPushButton#healthPill {{ padding: 3pt 5pt; font-size: 9pt; }}"
         f"QPushButton:hover {{ background-color: {btn_hover}; }}"
-        f"QPushButton:checked {{ background-color: {accent}; color: #ffffff; "
-        f"border: 1px solid {accent}; font-weight: 600; }}"
+        f"QPushButton:checked {{ background-color: {accent}; color: {accent_fg}; "
+        f"border: 1.5px solid {accent}; font-weight: 600; }}"
+        f"QPushButton:checked:hover {{ background-color: {accent}; color: {accent_fg}; "
+        f"border: 1.5px solid {text}; }}"
         f"QPushButton:disabled {{ color: {muted}; border-color: {border}; }}"
-        f"QPushButton[primary='true'] {{ background-color: {accent}; color: #ffffff; "
+        f"QPushButton[primary='true'] {{ background-color: {accent}; color: {accent_fg}; "
         f"border: 1px solid {accent}; font-weight: 600; }}"
         "QScrollArea { border: none; background: transparent; }"
         "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"

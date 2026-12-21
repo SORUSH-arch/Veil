@@ -175,16 +175,28 @@ def test_presets_esc_hide_and_plaintext_labels(
     lbl = plain_label("<b>untrusted</b>")
     assert lbl.textFormat() == Qt.TextFormat.PlainText
 
-    # Preset switching: Standard -> Strict -> Custom
+    # Preset switching: fresh default (auto_sync_tz=False) is Custom -> Standard -> Strict -> Custom
+    assert win.preset_badge_lbl.text() == "Custom"
+    assert win.std_preset_btn.isChecked() is False
+    assert win.strict_preset_btn.isChecked() is False
+
+    win.apply_preset("standard")
     assert win.preset_badge_lbl.text() == "Standard"
+    assert win.std_preset_btn.isChecked() is True
+    assert win.strict_preset_btn.isChecked() is False
+
     win.apply_preset("strict")
     qtbot.waitUntil(lambda: backend.ks_active and backend.ipv6_active, timeout=3000)
     assert win.preset_badge_lbl.text() == "Strict"
+    assert win.strict_preset_btn.isChecked() is True
+    assert win.std_preset_btn.isChecked() is False
     assert win.quic_disable_chk.isChecked() is True
 
     # Toggle TZ off -> switches to Custom
     win.tz_chk.setChecked(False)
     assert win.preset_badge_lbl.text() == "Custom"
+    assert win.std_preset_btn.isChecked() is False
+    assert win.strict_preset_btn.isChecked() is False
 
     # Escape key hides window to tray
     win.show()
@@ -288,3 +300,115 @@ def test_config_export_and_import_roundtrip(
     win._on_import_config()
     assert win.proxy_input.text() == "socks5://127.0.0.1:10808"
     assert win.electron_apps_input.text() == "ChatGPT, Claude"
+
+
+def test_banner_layer_count_matches_active_health_pills(
+    veil_window: tuple[VeilMainWindow, _FakePrivilegedBackend],
+) -> None:
+    win, _backend = veil_window
+    win.tz_chk.setChecked(True)
+    win.last_win_tz = "W. Europe Standard Time"
+    win.last_backend_status = {
+        "active_tz": "W. Europe Standard Time",
+        "webrtc_firewall": False,
+        "hosts_blocker": False,
+        "location_blocked": True,
+        "smhnr_disabled": False,
+        "browser_policies": {"Chrome": True, "Edge": True, "Brave": False, "Firefox": False},
+        "wfp": {
+            "kill_switch_active": False,
+            "ipv6_guard_active": False,
+            "vpn_coexistence": {"conflict": False, "managed_by": None},
+        },
+    }
+    win._refresh_overall_shield_ui()
+    assert win.health_pills.active_count() == 3
+    assert win.shield_banner.title_lbl.text() == "Protected (3 active layers)"
+
+
+def test_preset_indicator_syncs_with_actual_toggles_not_stale_config(
+    qtbot: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mw_mod, "is_admin", lambda: False)
+    monkeypatch.setattr(mw_mod, "get_system_proxy_status", lambda: (False, ""))
+    monkeypatch.setattr(mw_mod, "is_user_startup_enabled", lambda: False)
+    monkeypatch.setattr(mw_mod, "get_current_windows_tz", lambda: "Iran Standard Time")
+    monkeypatch.setattr(mw_mod, "restore_system_proxy", lambda: "Proxy unchanged")
+
+    backend = _FakePrivilegedBackend()
+    store = ConfigStore(tmp_path / "config.json")
+    cfg = store.load()
+    cfg.preset = "strict"
+    cfg.auto_sync_tz = True
+    cfg.browser_quic_disable = False
+    store.save(cfg)
+
+    win = VeilMainWindow(
+        backend=backend,
+        config_store=store,
+        enable_os_hooks=False,
+        auto_refresh_on_init=False,
+    )
+    qtbot.addWidget(win)
+    try:
+        assert win.preset_badge_lbl.text() == "Standard"
+        assert win.std_preset_btn.isChecked() is True
+        assert win.strict_preset_btn.isChecked() is False
+
+        # Enabling a non-Standard toggle without full Strict -> Custom
+        win.smhnr_chk.setChecked(True)
+        qtbot.waitUntil(lambda: backend.smhnr_disabled, timeout=3000)
+        qtbot.waitUntil(lambda: win.preset_badge_lbl.text() == "Custom", timeout=3000)
+        assert win.std_preset_btn.isChecked() is False
+        assert win.strict_preset_btn.isChecked() is False
+    finally:
+        win.shutdown_and_quit(restore_defaults=False)
+
+
+def test_dark_mode_checkbox_indicator_and_overview_fits_without_scrollbar(
+    qtbot: Any,
+    veil_window: tuple[VeilMainWindow, _FakePrivilegedBackend],
+) -> None:
+    from ui.theme import build_adaptive_stylesheet
+
+    qss_dark = build_adaptive_stylesheet(dark=True, accent="#2563eb")
+    assert qss_dark.count("{") == qss_dark.count("}"), "Unbalanced braces in QSS stylesheet"
+    assert "QCheckBox::indicator:checked" in qss_dark
+    assert "background-color: #2563eb" in qss_dark
+    assert "check_mark.png" in qss_dark
+
+    qss_bright = build_adaptive_stylesheet(dark=True, accent="#60cdff")
+    assert qss_bright.count("{") == qss_bright.count("}")
+    assert "check_mark_dark.png" in qss_bright
+
+    # Verify Qt 6.12 actually parses and paints the accent-filled checked box + checkmark.
+    win, _backend = veil_window
+    win.setStyleSheet(qss_dark)
+    win.tz_chk.setChecked(True)
+    win.show()
+    qtbot.waitExposed(win)
+    img = win.tz_chk.grab().toImage()
+    blue_px = sum(
+        1
+        for y in range(img.height())
+        for x in range(min(28, img.width()))
+        if img.pixelColor(x, y).blue() > 180 and img.pixelColor(x, y).red() < 90
+    )
+    white_px = sum(
+        1
+        for y in range(img.height())
+        for x in range(min(22, img.width()))
+        if img.pixelColor(x, y).red() > 210
+        and img.pixelColor(x, y).green() > 210
+        and img.pixelColor(x, y).blue() > 210
+    )
+    assert blue_px > 100, f"Expected accent-filled checked box, got blue_px={blue_px}"
+    assert white_px > 10, f"Expected visible checkmark stroke, got white_px={white_px}"
+
+    scroll = win.tabs.widget(0)
+    assert scroll is not None
+    vbar = scroll.verticalScrollBar()
+    assert vbar is not None
+    assert vbar.maximum() == 0, f"Overview overflows vertically by {vbar.maximum()}px"

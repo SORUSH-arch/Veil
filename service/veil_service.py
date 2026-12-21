@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import ctypes
 import logging
@@ -201,15 +202,50 @@ class VeilWindowsService:
             _SERVICE_TABLE_ENTRYW(SERVICE_NAME, self._main_cb),
             _SERVICE_TABLE_ENTRYW(None, _SERVICE_MAIN_FUNC(0)),
         )
-        ok = self._advapi32.StartServiceCtrlDispatcherW(ctypes.byref(table))
+        ok = self._advapi32.StartServiceCtrlDispatcherW(table)
         return 0 if ok else 1
 
 
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="VeilService",
+        description="Veil privileged Windows Service host.",
+        add_help=False,
+    )
+    parser.add_argument(
+        "-h",
+        "--help",
+        action="store_true",
+        help="Show this help message and exit.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--emergency-restore",
+        action="store_true",
+        help="Restore all Veil-managed OS state offline and remove legacy startup task.",
+    )
+    mode.add_argument(
+        "--run-console",
+        action="store_true",
+        help="Run the Named Pipe RPC server in the foreground for debugging.",
+    )
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = argv if argv is not None else sys.argv[1:]
-    if "--emergency-restore" in args:
+    raw_args = list(argv) if argv is not None else sys.argv[1:]
+    parser = _build_arg_parser()
+    try:
+        ns = parser.parse_args(raw_args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) and exc.code != 0 else 2
+
+    if ns.help:
+        parser.print_help(sys.stdout)
+        return 0
+    if ns.emergency_restore:
         return run_emergency_restore()
-    if "--run-console" in args:
+    if ns.run_console:
         backend = LocalPrivilegedBackend()
         reconcile_on_startup(backend)
         server = NamedPipeServer(backend)

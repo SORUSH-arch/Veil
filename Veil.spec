@@ -117,6 +117,8 @@ def _prune_toc(toc):
 shared_datas = [
     ("assets/veil.ico", "assets"),
     ("assets/windows_zones.json", "assets"),
+    ("assets/check_mark.png", "assets"),
+    ("assets/check_mark_dark.png", "assets"),
 ]
 shared_datas += collect_data_files("tzdata")
 
