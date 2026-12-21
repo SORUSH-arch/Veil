@@ -10,8 +10,10 @@ from __future__ import annotations
 import ctypes
 import ipaddress
 import re
+import socket
+import struct
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Any, Protocol
@@ -22,6 +24,37 @@ from core.sys_utils import is_admin, run_system_cmd
 
 VEIL_WFP_PROVIDER_GUID = uuid.UUID("9f3e7b1c-8c4a-4f9e-b1c2-7d5e8a2f4b10")
 VEIL_WFP_SUBLAYER_GUID = uuid.UUID("7a4d2c9e-5b1f-4e6a-9d8c-3f2e1a6b8c20")
+VEIL_WFP_IPV6_SUBLAYER_GUID = uuid.UUID("8b5e3daf-6c2a-4f7b-ae9d-403f2b7c9d31")
+
+IF_TYPE_PPP = 23
+IF_TYPE_PROP_VIRTUAL = 53
+IF_TYPE_TUNNEL = 131
+_VPN_TUNNEL_IF_TYPES: frozenset[int] = frozenset(
+    {IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL}
+)
+_VPN_ALIAS_KEYWORDS: tuple[str, ...] = (
+    "wintun",
+    "wireguard",
+    "wg",
+    "tun",
+    "tap",
+    "vpn",
+    "mullvad",
+    "proton",
+    "nord",
+    "warp",
+    "tailscale",
+    "sing-box",
+    "clash",
+    "xray",
+    "hiddify",
+    "nekoray",
+    "v2ray",
+    "openvpn",
+    "outline",
+    "cloudflare",
+    "ivpn",
+)
 
 FWPM_SESSION_FLAG_DYNAMIC = 0x00000001
 RPC_C_AUTHN_WINNT = 10
@@ -353,6 +386,69 @@ def detect_vpn_wfp_conflict(sublayer_names: Sequence[str]) -> dict[str, Any]:
     }
 
 
+class _SOCKADDR_IN(ctypes.Structure):
+    _fields_ = [
+        ("sin_family", ctypes.c_uint16),
+        ("sin_port", ctypes.c_uint16),
+        ("sin_addr", ctypes.c_uint32),
+        ("sin_zero", ctypes.c_char * 8),
+    ]
+
+
+def detect_active_vpn_tunnel_luid() -> int | None:
+    """Detect the active default-route VPN tunnel interface LUID via iphlpapi (read-only)."""
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlpapi.GetBestInterfaceEx.argtypes = [
+            ctypes.POINTER(_SOCKADDR_IN),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        iphlpapi.GetBestInterfaceEx.restype = ctypes.c_uint32
+        iphlpapi.ConvertInterfaceIndexToLuid.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        iphlpapi.ConvertInterfaceIndexToLuid.restype = ctypes.c_uint32
+        iphlpapi.ConvertInterfaceLuidToAlias.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_wchar_p,
+            ctypes.c_size_t,
+        ]
+        iphlpapi.ConvertInterfaceLuidToAlias.restype = ctypes.c_uint32
+
+        addr = _SOCKADDR_IN()
+        addr.sin_family = 2  # AF_INET
+        addr.sin_port = 0
+        addr.sin_addr = struct.unpack("<I", socket.inet_aton("1.1.1.1"))[0]
+        if_idx = ctypes.c_uint32(0)
+        if int(iphlpapi.GetBestInterfaceEx(ctypes.byref(addr), ctypes.byref(if_idx))) != 0:
+            return None
+        if if_idx.value == 0:
+            return None
+
+        luid = ctypes.c_uint64(0)
+        if int(iphlpapi.ConvertInterfaceIndexToLuid(if_idx, ctypes.byref(luid))) != 0:
+            return None
+        if luid.value == 0:
+            return None
+
+        if_type = (int(luid.value) >> 48) & 0xFFFF
+        if if_type in _VPN_TUNNEL_IF_TYPES:
+            return int(luid.value)
+
+        alias_buf = ctypes.create_unicode_buffer(257)
+        if (
+            int(iphlpapi.ConvertInterfaceLuidToAlias(ctypes.byref(luid), alias_buf, len(alias_buf)))
+            == 0
+        ):
+            low_alias = alias_buf.value.lower()
+            if any(kw in low_alias for kw in _VPN_ALIAS_KEYWORDS):
+                return int(luid.value)
+    except (OSError, AttributeError):
+        return None
+    return None
+
+
 class WFPDriverProtocol(Protocol):
     """Low-level injectable WFP driver interface (real fwpuclnt.dll or test double)."""
 
@@ -361,7 +457,9 @@ class WFPDriverProtocol(Protocol):
     def begin_transaction(self, handle: int) -> None: ...
     def commit_transaction(self, handle: int) -> None: ...
     def abort_transaction(self, handle: int) -> None: ...
-    def install_sublayer(self, handle: int, sublayer_guid: uuid.UUID, name: str) -> None: ...
+    def install_sublayer(
+        self, handle: int, sublayer_guid: uuid.UUID, name: str, *, weight: int = 0xFFFF
+    ) -> None: ...
     def add_filter(self, handle: int, sublayer_guid: uuid.UUID, spec: WFPFilterSpec) -> int: ...
     def list_sublayer_names(self, handle: int) -> list[str]: ...
 
@@ -668,12 +766,14 @@ class Win32WFPDriver:
     def abort_transaction(self, handle: int) -> None:
         self._fwpuclnt.FwpmTransactionAbort0(ctypes.c_void_p(handle))
 
-    def install_sublayer(self, handle: int, sublayer_guid: uuid.UUID, name: str) -> None:
+    def install_sublayer(
+        self, handle: int, sublayer_guid: uuid.UUID, name: str, *, weight: int = 0xFFFF
+    ) -> None:
         sublayer = _FWPM_SUBLAYER0()
         sublayer.subLayerKey = _guid_from_uuid(sublayer_guid)
         sublayer.displayData = _FWPM_DISPLAY_DATA0(name, "Veil Dynamic WFP Sublayer")
         sublayer.flags = 0
-        sublayer.weight = 0xFFFF
+        sublayer.weight = max(0, min(0xFFFF, int(weight)))
         rc = int(
             self._fwpuclnt.FwpmSubLayerAdd0(ctypes.c_void_p(handle), ctypes.byref(sublayer), None)
         )
@@ -800,9 +900,16 @@ class WFPEngine:
         *,
         driver: WFPDriverProtocol | None = None,
         store: StateStore | None = None,
+        detect_vpn_luid: Callable[[], int | None] | None = None,
     ) -> None:
         self._driver = driver
         self._store = store if store is not None else StateStore(get_service_state_file())
+        if detect_vpn_luid is not None:
+            self._detect_vpn_luid: Callable[[], int | None] = detect_vpn_luid
+        elif driver is None:
+            self._detect_vpn_luid = detect_active_vpn_tunnel_luid
+        else:
+            self._detect_vpn_luid = lambda: None
         self._kill_switch_handle: int | None = None
         self._kill_switch_plan: list[WFPFilterSpec] = []
         self._ipv6_handle: int | None = None
@@ -839,8 +946,10 @@ class WFPEngine:
     def _apply_plan(
         self,
         plan: list[WFPFilterSpec],
+        sublayer_guid: uuid.UUID,
         sublayer_name: str,
         *,
+        sublayer_weight: int = 0xFFFF,
         check_vpn_conflict: bool = False,
     ) -> tuple[int | None, dict[str, Any]]:
         drv = self._get_driver()
@@ -855,9 +964,9 @@ class WFPEngine:
 
             drv.begin_transaction(handle)
             try:
-                drv.install_sublayer(handle, VEIL_WFP_SUBLAYER_GUID, sublayer_name)
+                drv.install_sublayer(handle, sublayer_guid, sublayer_name, weight=sublayer_weight)
                 for spec in plan:
-                    drv.add_filter(handle, VEIL_WFP_SUBLAYER_GUID, spec)
+                    drv.add_filter(handle, sublayer_guid, spec)
                 drv.commit_transaction(handle)
             except Exception:
                 drv.abort_transaction(handle)
@@ -879,17 +988,36 @@ class WFPEngine:
     ) -> dict[str, Any]:
         if not is_admin():
             raise PermissionError("Administrator/Service privileges required for WFP Kill Switch.")
+        effective_luid = vpn_luid
+        if mode == "tunnel" and effective_luid is None:
+            effective_luid = self._detect_vpn_luid()
+        app_list = list(vpn_app_paths)
+        if mode == "tunnel" and effective_luid is None and not app_list:
+            raise RuntimeError(
+                "No active VPN tunnel interface or allowlisted VPN executable detected. "
+                "Connect your VPN first or add your VPN executable under Advanced to avoid "
+                "locking out internet access."
+            )
+        if mode == "proxy_app_allowlist" and not app_list:
+            raise RuntimeError(
+                "Proxy Kill Switch requires at least one allowlisted proxy executable (.exe) "
+                "under Advanced to avoid locking out internet access."
+            )
         plan = build_kill_switch_plan(
             mode=mode,
             lan_exclusion=lan_exclusion,
             lan_mdns_allow=lan_mdns_allow,
             custom_lan_cidrs=custom_lan_cidrs,
-            vpn_luid=vpn_luid,
-            vpn_app_paths=vpn_app_paths,
+            vpn_luid=effective_luid,
+            vpn_app_paths=app_list,
         )
         self.disable_kill_switch()
         handle, conflict = self._apply_plan(
-            plan, "Veil Dynamic Kill Switch Sublayer", check_vpn_conflict=True
+            plan,
+            VEIL_WFP_SUBLAYER_GUID,
+            "Veil Dynamic Kill Switch Sublayer",
+            sublayer_weight=0xFFFF,
+            check_vpn_conflict=True,
         )
         if conflict["conflict"]:
             return {
@@ -909,12 +1037,23 @@ class WFPEngine:
             "kill_switch",
             {"mode": mode, "lan_exclusion": lan_exclusion, "filter_count": len(plan)},
             veil_owned=True,
+            metadata={
+                "kwargs": {
+                    "mode": mode,
+                    "lan_exclusion": lan_exclusion,
+                    "lan_mdns_allow": lan_mdns_allow,
+                    "custom_lan_cidrs": list(custom_lan_cidrs),
+                    "vpn_luid": effective_luid,
+                    "vpn_app_paths": app_list,
+                }
+            },
         )
         return {
             "ok": True,
             "enabled": True,
             "deferred": False,
             "dynamic_session": True,
+            "vpn_luid": effective_luid,
             "filter_count": len(plan),
         }
 
@@ -935,10 +1074,17 @@ class WFPEngine:
     ) -> dict[str, Any]:
         if not is_admin():
             raise PermissionError("Administrator/Service privileges required for WFP IPv6 Guard.")
-        plan = build_ipv6_guard_plan(allow_tunneled_v6=allow_tunneled_v6, vpn_luid=vpn_luid)
+        effective_luid = vpn_luid
+        if allow_tunneled_v6 and effective_luid is None:
+            effective_luid = self._detect_vpn_luid()
+        plan = build_ipv6_guard_plan(allow_tunneled_v6=allow_tunneled_v6, vpn_luid=effective_luid)
         self.disable_ipv6_guard()
         handle, _ = self._apply_plan(
-            plan, "Veil Dynamic IPv6 Guard Sublayer", check_vpn_conflict=False
+            plan,
+            VEIL_WFP_IPV6_SUBLAYER_GUID,
+            "Veil Dynamic IPv6 Guard Sublayer",
+            sublayer_weight=0xFFFE,
+            check_vpn_conflict=False,
         )
         self._ipv6_handle = handle
         self._ipv6_plan = plan
@@ -946,11 +1092,18 @@ class WFPEngine:
             "ipv6_guard",
             {"allow_tunneled_v6": allow_tunneled_v6, "filter_count": len(plan)},
             veil_owned=True,
+            metadata={
+                "kwargs": {
+                    "allow_tunneled_v6": allow_tunneled_v6,
+                    "vpn_luid": effective_luid,
+                }
+            },
         )
         return {
             "ok": True,
             "enabled": True,
             "dynamic_session": True,
+            "vpn_luid": effective_luid,
             "filter_count": len(plan),
         }
 

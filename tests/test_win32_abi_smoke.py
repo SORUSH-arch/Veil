@@ -275,6 +275,7 @@ def test_real_win32_sddl_and_read_only_helpers_unmocked() -> None:
         _win32_active_console_session,
         sddl_security_attributes,
     )
+    from service.wfp_engine import detect_active_vpn_tunnel_luid
 
     for sddl in (SERVICE_PIPE_SDDL, PROGRAMDATA_DIR_SDDL):
         with sddl_security_attributes(sddl) as sa:
@@ -287,6 +288,8 @@ def test_real_win32_sddl_and_read_only_helpers_unmocked() -> None:
     assert isinstance(get_current_windows_tz(), str) and get_current_windows_tz()
     assert get_active_default_adapter_key().startswith(("if-", "default"))
     assert isinstance(_win32_active_console_session(), int)
+    luid = detect_active_vpn_tunnel_luid()
+    assert luid is None or (isinstance(luid, int) and luid > 0)
 
     procs = _win32_list_processes()
     my_pid = os.getpid()

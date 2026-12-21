@@ -65,18 +65,31 @@ def is_location_blocked() -> bool:
     return consent == "deny" or (policy is not None and policy[0] == 1)
 
 
-def audit_location_state() -> dict[str, Any]:
+def audit_user_location_state() -> dict[str, str]:
+    """Read interactive user HKCU location consent values (must run in unprivileged Tray)."""
+    hkcu_consent = _read_reg(winreg.HKEY_CURRENT_USER, HKCU_LOCATION_KEY, "Value")
+    hkcu_nonpkg = _read_reg(winreg.HKEY_CURRENT_USER, HKCU_NONPACKAGED_KEY, "Value")
+    return {
+        "hkcu_consent": str(hkcu_consent[0]) if hkcu_consent is not None else "Unknown",
+        "hkcu_nonpackaged": str(hkcu_nonpkg[0]) if hkcu_nonpkg is not None else "Unknown",
+    }
+
+
+def audit_location_state(*, include_hkcu: bool = True) -> dict[str, Any]:
     """Read full Windows location & auto-timezone state for diagnostics and health pills."""
     hklm_consent = get_location_consent()
     policy = _read_reg(winreg.HKEY_LOCAL_MACHINE, LOCATION_POLICY_KEY, "DisableLocation")
-    hkcu_consent = _read_reg(winreg.HKEY_CURRENT_USER, HKCU_LOCATION_KEY, "Value")
-    hkcu_nonpkg = _read_reg(winreg.HKEY_CURRENT_USER, HKCU_NONPACKAGED_KEY, "Value")
     tz_auto = _read_reg(winreg.HKEY_LOCAL_MACHINE, TZ_AUTOUPDATE_KEY, "Start")
+    user_audit = (
+        audit_user_location_state()
+        if include_hkcu
+        else {"hkcu_consent": "Session0", "hkcu_nonpackaged": "Session0"}
+    )
     return {
         "hklm_consent": hklm_consent,
         "disable_location_policy": policy[0] if policy is not None else None,
-        "hkcu_consent": str(hkcu_consent[0]) if hkcu_consent is not None else "Unknown",
-        "hkcu_nonpackaged": str(hkcu_nonpkg[0]) if hkcu_nonpkg is not None else "Unknown",
+        "hkcu_consent": user_audit["hkcu_consent"],
+        "hkcu_nonpackaged": user_audit["hkcu_nonpackaged"],
         "tzautoupdate_start": int(tz_auto[0]) if tz_auto is not None else None,
     }
 

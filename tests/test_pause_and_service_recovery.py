@@ -91,3 +91,48 @@ def test_emergency_restore_cli_runs_cleanly(
 
     rc = veil_service.run_emergency_restore(backend)
     assert rc == 0
+
+
+def test_pause_resume_preserves_wfp_kwargs_across_backend_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from service import wfp_engine
+    from service.wfp_engine import WFPEngine
+    from tests.test_wfp_engine import _FakeWFPDriver
+
+    monkeypatch.setattr(wfp_engine, "is_admin", lambda: True)
+    monkeypatch.setattr("core.backend.is_hosts_blocker_enabled", lambda: False)
+    monkeypatch.setattr("core.backend.is_webrtc_firewall_enabled", lambda: False)
+
+    store = StateStore(tmp_path / "state.json")
+    drv1 = _FakeWFPDriver()
+    eng1 = WFPEngine(driver=drv1, store=store, detect_vpn_luid=lambda: None)
+    be1 = LocalPrivilegedBackend(store=store, wfp_engine=eng1, enable_pause_timer=False)
+
+    res = be1.set_kill_switch(
+        True,
+        mode="proxy_app_allowlist",
+        lan_mdns_allow=True,
+        custom_lan_cidrs=["192.168.77.0/24"],
+        vpn_app_paths=[r"C:\VPN\xray.exe"],
+    )
+    assert res["enabled"] is True
+    assert eng1.kill_switch_active is True
+
+    # Pause disables WFP kill switch and persists kwargs to StateStore.
+    p = be1.pause_network_layers(900)
+    assert p["paused"] is True
+    assert eng1.kill_switch_active is False
+
+    # Simulate VeilService restart (fresh LocalPrivilegedBackend with empty in-memory kwargs).
+    drv2 = _FakeWFPDriver()
+    eng2 = WFPEngine(driver=drv2, store=store, detect_vpn_luid=lambda: None)
+    be2 = LocalPrivilegedBackend(store=store, wfp_engine=eng2, enable_pause_timer=False)
+    r = be2.resume_network_layers()
+    assert r["ok"] is True
+    assert "kill_switch" in r["resumed_layers"]
+    assert eng2.kill_switch_active is True
+    cond_vals = {v for f in drv2.installed_filters for _k, v in f.conditions}
+    assert r"C:\VPN\xray.exe" in cond_vals
+    assert "192.168.77.0/24" in cond_vals

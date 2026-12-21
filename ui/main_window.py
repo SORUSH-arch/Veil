@@ -49,6 +49,7 @@ from core.user_startup import (
     enable_user_startup,
     is_user_startup_enabled,
 )
+from core.win_location import audit_user_location_state
 from core.win_proxy import (
     enable_system_proxy,
     get_system_proxy_status,
@@ -220,6 +221,7 @@ class VeilMainWindow(QWidget):
         self.strict_preset_btn.clicked.connect(lambda: self.apply_preset("strict"))
 
         self.preset_badge_lbl = plain_label("Standard", parent=self)
+        self.preset_badge_lbl.setObjectName("presetBadge")
         self.mode_lbl = plain_label(
             f"Backend: {self.backend_mode} | Admin: {'YES' if is_admin() else 'NO'}",
             parent=self,
@@ -236,6 +238,8 @@ class VeilMainWindow(QWidget):
         self.tabs.addTab(self._build_overview_tab(), "Overview")
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
         outer.addWidget(self.tabs, 1)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setFocus()
 
     def _build_overview_tab(self) -> QScrollArea:
         scroll = QScrollArea(self)
@@ -248,7 +252,7 @@ class VeilMainWindow(QWidget):
 
         self.shield_banner = ShieldBanner(container)
         self.shield_banner.resume_clicked.connect(self._on_resume_pause)
-        self.shield_banner.extend_pause_clicked.connect(lambda: self._on_pause_protection(300))
+        self.shield_banner.extend_pause_clicked.connect(lambda: self._on_extend_pause(300))
         layout.addWidget(self.shield_banner)
 
         self.parity_row = ParityRow(container)
@@ -269,8 +273,8 @@ class VeilMainWindow(QWidget):
         # --- System-Wide Controls ---
         sys_box = QGroupBox("System-Wide Protection (All Apps && Browsers)", container)
         sys_layout = QVBoxLayout(sys_box)
-        sys_layout.setContentsMargins(8, 6, 8, 6)
-        sys_layout.setSpacing(3)
+        sys_layout.setContentsMargins(6, 4, 6, 4)
+        sys_layout.setSpacing(4)
 
         self.tz_chk = QCheckBox("Auto-sync Windows Timezone with VPN exit", sys_box)
         self.tz_chk.setAccessibleName("Auto sync Windows timezone")
@@ -318,8 +322,8 @@ class VeilMainWindow(QWidget):
             "Browser && App Controls (Chrome, Edge, Brave, Firefox, Electron)", container
         )
         br_layout = QVBoxLayout(br_box)
-        br_layout.setContentsMargins(8, 6, 8, 6)
-        br_layout.setSpacing(3)
+        br_layout.setContentsMargins(6, 4, 6, 4)
+        br_layout.setSpacing(4)
 
         self.policy_chk = QCheckBox(
             "Enforce Browser Privacy Policies (WebRTC, Geo, Telemetry)", br_box
@@ -421,6 +425,16 @@ class VeilMainWindow(QWidget):
         self.custom_cidrs_input.editingFinished.connect(self._save_user_config)
         adv_layout.addWidget(cidr_lbl)
         adv_layout.addWidget(self.custom_cidrs_input)
+
+        vpn_apps_lbl = QLabel("Allowed &VPN / Proxy Executables (.exe, comma-separated):", adv_box)
+        self.vpn_apps_input = QLineEdit(adv_box)
+        vpn_apps_lbl.setBuddy(self.vpn_apps_input)
+        self.vpn_apps_input.setPlaceholderText(
+            r"e.g. C:\Program Files\WireGuard\wireguard.exe, C:\Tools\xray\xray.exe"
+        )
+        self.vpn_apps_input.editingFinished.connect(self._save_user_config)
+        adv_layout.addWidget(vpn_apps_lbl)
+        adv_layout.addWidget(self.vpn_apps_input)
 
         self.mdns_chk = QCheckBox("Allow mDNS / Syncthing local multicast in Kill Switch", adv_box)
         self.mdns_chk.toggled.connect(lambda _: self._save_user_config())
@@ -545,6 +559,7 @@ class VeilMainWindow(QWidget):
         if self.config.proxy_url:
             self.proxy_input.setText(self.config.proxy_url)
         self.custom_cidrs_input.setText(", ".join(self.config.custom_lan_cidrs))
+        self.vpn_apps_input.setText(", ".join(self.config.vpn_app_paths))
         self.electron_apps_input.setText(", ".join(self.config.electron_apps))
         self._update_preset_indicators(self.detect_preset_state())
 
@@ -582,6 +597,10 @@ class VeilMainWindow(QWidget):
 
     def apply_preset(self, preset: str) -> None:
         """Apply Standard or Strict protection preset cleanly."""
+        prev_quic = self.quic_disable_chk.isChecked()
+        prev_doh = self.doh_disable_chk.isChecked()
+        prev_tz = self.tz_chk.isChecked()
+
         if preset == "standard":
             self.config.preset = "standard"
             self._set_checked_quiet(self.tz_chk, True)
@@ -590,6 +609,8 @@ class VeilMainWindow(QWidget):
             self._set_checked_quiet(self.lan_excl_chk, True)
             if self.ks_chk.isChecked():
                 self.ks_chk.setChecked(False)
+            if self.ipv6_chk.isChecked():
+                self.ipv6_chk.setChecked(False)
         elif preset == "strict":
             self.config.preset = "strict"
             self._set_checked_quiet(self.tz_chk, True)
@@ -601,6 +622,13 @@ class VeilMainWindow(QWidget):
                 self.ipv6_chk.setChecked(True)
         self._update_preset_indicators(self.config.preset)
         self._save_user_config()
+        if self.policy_chk.isChecked() and (
+            prev_quic != self.quic_disable_chk.isChecked()
+            or prev_doh != self.doh_disable_chk.isChecked()
+        ):
+            self._on_policy_toggled(True)
+        if not prev_tz and self.tz_chk.isChecked() and self.last_win_tz:
+            self._sync_timezone_async(self.last_win_tz)
         self.activity_log.append_event("INFO", f"Applied '{preset}' preset.")
 
     def _save_user_config(self) -> None:
@@ -616,12 +644,15 @@ class VeilMainWindow(QWidget):
             x.strip() for x in self.electron_apps_input.text().split(",") if x.strip()
         ]
         raw_cidrs = [x.strip() for x in self.custom_cidrs_input.text().split(",") if x.strip()]
+        raw_apps = [x.strip() for x in self.vpn_apps_input.text().split(",") if x.strip()]
         try:
             self.config.custom_lan_cidrs = raw_cidrs
+            self.config.vpn_app_paths = raw_apps
             self.config.validate()
         except ValueError as exc:
-            self.error_banner.show_error(f"Invalid CIDR setting: {exc}", show_retry=False)
+            self.error_banner.show_error(f"Invalid network setting: {exc}", show_retry=False)
             self.config.custom_lan_cidrs = []
+            self.config.vpn_app_paths = []
         self.config.preset = self.detect_preset_state()
         self._update_preset_indicators(self.config.preset)
 
@@ -688,6 +719,9 @@ class VeilMainWindow(QWidget):
         self.health_pills.set_pill_state("browsers", "active" if any(pol.values()) else "off")
         self.health_pills.set_pill_state(
             "location", "active" if self.last_backend_status.get("location_blocked") else "off"
+        )
+        self.health_pills.set_pill_state(
+            "webrtc", "active" if self.last_backend_status.get("webrtc_firewall") else "off"
         )
 
         # Keep banner layer count strictly aligned with active health pills.
@@ -762,6 +796,9 @@ class VeilMainWindow(QWidget):
             status["proxy_enabled"] = proxy_en
             status["proxy_server_url"] = wininet_to_url_proxy(proxy_srv)
             status["user_startup"] = is_user_startup_enabled()
+            loc_audit = status.get("location_audit")
+            if isinstance(loc_audit, dict):
+                loc_audit.update(audit_user_location_state())
             return status
 
         def _apply(res: Any, err: Exception | None) -> None:
@@ -943,6 +980,7 @@ class VeilMainWindow(QWidget):
                 lan_exclusion=self.lan_excl_chk.isChecked(),
                 lan_mdns_allow=self.mdns_chk.isChecked(),
                 custom_lan_cidrs=self.config.custom_lan_cidrs,
+                vpn_app_paths=self.config.vpn_app_paths,
                 mode=mode,
             ),
             _done,
@@ -1080,19 +1118,36 @@ class VeilMainWindow(QWidget):
             self.error_banner.show_error(f"System proxy error: {exc}", show_retry=False)
 
     def _on_launch_cdp(self) -> None:
-        try:
-            lang = (
-                country_to_locale(self.last_info.country_code)
-                if (self.last_info and self.config.align_cdp_locale)
-                else None
-            )
+        self.launch_cdp_btn.setEnabled(False)
+        lang = (
+            country_to_locale(self.last_info.country_code)
+            if (self.last_info and self.config.align_cdp_locale)
+            else None
+        )
+
+        def _launch() -> bool:
             _exe, transport = launch_shielded_chrome_pipe(lang=lang)
-            if self.cdp_engine.attach_transport(transport):
+            return self.cdp_engine.attach_transport(transport)
+
+        def _done(attached: Any, err: Exception | None) -> None:
+            self.launch_cdp_btn.setEnabled(True)
+            if err is not None:
+                self.error_banner.show_error(
+                    f"Launch Shielded Chrome failed: {err}", show_retry=False
+                )
+                return
+            if attached:
                 self.activity_log.append_event("INFO", "Launched Shielded Chrome (CDP Pipe).")
                 if self.last_info:
                     self.sync_cdp_tabs(silent_if_none=False)
-        except Exception as exc:
-            self.error_banner.show_error(f"Launch Shielded Chrome failed: {exc}", show_retry=False)
+            else:
+                self.error_banner.show_error(
+                    "Shielded Chrome started, but the CDP pipe handshake timed out. "
+                    "Click Sync CDP Tabs or relaunch.",
+                    show_retry=False,
+                )
+
+        self._run_bg_op(_launch, _done)
 
     def sync_cdp_tabs(self, silent_if_none: bool = False) -> None:
         if not self.last_info or (self.cdp_worker and self.cdp_worker.isRunning()):
@@ -1112,6 +1167,10 @@ class VeilMainWindow(QWidget):
             self._on_resume_pause()
         else:
             self._on_pause_protection(900)
+
+    def _on_extend_pause(self, extra_sec: int) -> None:
+        new_dur = min(7200, max(extra_sec, self._pause_remaining_sec + extra_sec))
+        self._on_pause_protection(new_dur)
 
     def _on_pause_protection(self, duration_sec: int) -> None:
         def _done(res: Any, err: Exception | None) -> None:
@@ -1153,20 +1212,37 @@ class VeilMainWindow(QWidget):
         else:
             self._refresh_overall_shield_ui()
 
-    def run_self_test_dialog(self) -> DiagnosticsReport | None:
-        """Run One-Click Leak Self-Test and display structured results dialog."""
-        report = run_leak_self_test(
-            self.last_info,
-            self.last_backend_status,
-            proxy_mode=self.use_lookup_proxy_chk.isChecked(),
-        )
-        self.activity_log.append_event(
-            "INFO", f"Leak self-test completed: {report.overall.upper()}"
-        )
-        dlg = DiagnosticsDialog(report, parent=self)
-        dlg.fix_requested.connect(self._handle_fix_action)
-        dlg.exec()
-        return report
+    def run_self_test_dialog(self) -> None:
+        """Run One-Click Leak Self-Test asynchronously off the UI thread and display results."""
+        if not self.selftest_btn.isEnabled():
+            return
+        self.selftest_btn.setEnabled(False)
+        self.selftest_btn.setText("Testing...")
+        info_snapshot = self.last_info
+        status_snapshot = dict(self.last_backend_status)
+        proxy_mode = self.use_lookup_proxy_chk.isChecked()
+
+        def _run() -> DiagnosticsReport:
+            return run_leak_self_test(
+                info_snapshot,
+                status_snapshot,
+                proxy_mode=proxy_mode,
+            )
+
+        def _done(report: Any, err: Exception | None) -> None:
+            self.selftest_btn.setEnabled(True)
+            self.selftest_btn.setText("Leak Self-Test")
+            if err is not None or not isinstance(report, DiagnosticsReport):
+                self.error_banner.show_error(f"Leak self-test failed: {err}", show_retry=False)
+                return
+            self.activity_log.append_event(
+                "INFO", f"Leak self-test completed: {report.overall.upper()}"
+            )
+            dlg = DiagnosticsDialog(report, parent=self)
+            dlg.fix_requested.connect(self._handle_fix_action)
+            dlg.exec()
+
+        self._run_bg_op(_run, _done)
 
     def _handle_fix_action(self, action: str) -> None:
         if action in ("sync_timezone", "timezone") and self.last_win_tz:

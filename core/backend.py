@@ -97,13 +97,13 @@ class LocalPrivilegedBackend:
             {
                 "kill_switch": (
                     lambda: self.wfp.kill_switch_active,
-                    lambda: self.wfp.disable_kill_switch(),
-                    lambda: self.wfp.enable_kill_switch(**self._last_ks_kwargs),
+                    self._pause_kill_switch,
+                    self._resume_kill_switch,
                 ),
                 "ipv6_guard": (
                     lambda: self.wfp.ipv6_guard_active,
-                    lambda: self.wfp.disable_ipv6_guard(),
-                    lambda: self.wfp.enable_ipv6_guard(**self._last_v6_kwargs),
+                    self._pause_ipv6_guard,
+                    self._resume_ipv6_guard,
                 ),
                 "hosts": (
                     is_hosts_blocker_enabled,
@@ -119,6 +119,75 @@ class LocalPrivilegedBackend:
             enable_timer=enable_pause_timer,
         )
 
+    def _pause_kill_switch(self) -> dict[str, Any]:
+        if not self._last_ks_kwargs:
+            entry = self.store.get_subsystem("kill_switch")
+            meta = (entry or {}).get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("kwargs"), dict):
+                self._last_ks_kwargs = dict(meta["kwargs"])
+        if self._last_ks_kwargs:
+            self.store.record_apply(
+                "pause_wfp_kwargs",
+                {"kill_switch": dict(self._last_ks_kwargs)},
+                veil_owned=True,
+            )
+            existing = self.store.get_subsystem("pause_wfp_kwargs")
+            merged = dict((existing or {}).get("baseline") or {})
+            merged["kill_switch"] = dict(self._last_ks_kwargs)
+            self.store.update_baseline("pause_wfp_kwargs", merged)
+        return self.wfp.disable_kill_switch()
+
+    def _resume_kill_switch(self) -> dict[str, Any]:
+        kwargs = dict(self._last_ks_kwargs)
+        if not kwargs:
+            entry = self.store.get_subsystem("pause_wfp_kwargs")
+            saved = ((entry or {}).get("baseline") or {}).get("kill_switch")
+            if isinstance(saved, dict):
+                kwargs = dict(saved)
+        res = self.wfp.enable_kill_switch(**kwargs)
+        self._clear_saved_pause_kwarg("kill_switch")
+        return res
+
+    def _pause_ipv6_guard(self) -> dict[str, Any]:
+        if not self._last_v6_kwargs:
+            entry = self.store.get_subsystem("ipv6_guard")
+            meta = (entry or {}).get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("kwargs"), dict):
+                self._last_v6_kwargs = dict(meta["kwargs"])
+        if self._last_v6_kwargs:
+            self.store.record_apply(
+                "pause_wfp_kwargs",
+                {"ipv6_guard": dict(self._last_v6_kwargs)},
+                veil_owned=True,
+            )
+            existing = self.store.get_subsystem("pause_wfp_kwargs")
+            merged = dict((existing or {}).get("baseline") or {})
+            merged["ipv6_guard"] = dict(self._last_v6_kwargs)
+            self.store.update_baseline("pause_wfp_kwargs", merged)
+        return self.wfp.disable_ipv6_guard()
+
+    def _resume_ipv6_guard(self) -> dict[str, Any]:
+        kwargs = dict(self._last_v6_kwargs)
+        if not kwargs:
+            entry = self.store.get_subsystem("pause_wfp_kwargs")
+            saved = ((entry or {}).get("baseline") or {}).get("ipv6_guard")
+            if isinstance(saved, dict):
+                kwargs = dict(saved)
+        res = self.wfp.enable_ipv6_guard(**kwargs)
+        self._clear_saved_pause_kwarg("ipv6_guard")
+        return res
+
+    def _clear_saved_pause_kwarg(self, key: str) -> None:
+        entry = self.store.get_subsystem("pause_wfp_kwargs")
+        if not entry:
+            return
+        baseline = dict(entry.get("baseline") or {})
+        baseline.pop(key, None)
+        if baseline:
+            self.store.update_baseline("pause_wfp_kwargs", baseline)
+        else:
+            self.store.clear_after_restore("pause_wfp_kwargs")
+
     def get_status(self) -> dict[str, Any]:
         try:
             active_tz = get_current_windows_tz()
@@ -132,7 +201,7 @@ class LocalPrivilegedBackend:
             "hosts_blocker": is_hosts_blocker_enabled(),
             "browser_policies": get_browser_policy_status(),
             "location_blocked": is_location_blocked(),
-            "location_audit": audit_location_state(),
+            "location_audit": audit_location_state(include_hkcu=False),
             "smhnr_disabled": is_smhnr_disabled(),
             "wfp": self.wfp.status(),
             "ipv6_transitions": audit_ipv6_transitions(),
@@ -260,6 +329,7 @@ class LocalPrivilegedBackend:
             self.pause_manager.stop()
             self.store.set_pause_until(None)
             self.store.clear_after_restore("pause")
+            self.store.clear_after_restore("pause_wfp_kwargs")
 
             if self.wfp.kill_switch_active or self.store.get_subsystem("kill_switch"):
                 try:

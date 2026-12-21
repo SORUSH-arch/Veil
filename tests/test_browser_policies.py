@@ -152,3 +152,90 @@ def test_uninstalled_browsers_are_skipped_and_empty_keys_cleaned_on_disable(
 
     browser_policies.disable_browser_policies(store=store)
     assert not fake_registry.has_key(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Google\Chrome")
+
+
+def test_toggling_quic_and_doh_suboptions_updates_hklm_and_preserves_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_registry: FakeRegistry,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(browser_policies, "is_admin", lambda: True)
+    store = StateStore(tmp_path / "state.json")
+    installed = {"Chrome": True, "Edge": False, "Brave": False, "Firefox": True}
+    chrome_key = r"SOFTWARE\Policies\Google\Chrome"
+    ff_key = browser_policies.FIREFOX_POLICY_PATH
+
+    # 1. Enable policies with QUIC=False, DoH=False
+    browser_policies.enable_browser_policies(
+        BrowserPolicyOptions(disable_quic=False, disable_doh=False),
+        store=store,
+        installed=installed,
+    )
+    assert fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "QuicAllowed") is None
+
+    # 2. Toggle QUIC=True and DoH=True while already active -> written AND added to baseline
+    browser_policies.enable_browser_policies(
+        BrowserPolicyOptions(disable_quic=True, disable_doh=True),
+        store=store,
+        installed=installed,
+    )
+    assert fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "QuicAllowed") == (
+        0,
+        winreg.REG_DWORD,
+    )
+    assert fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "DnsOverHttpsMode") == (
+        "off",
+        winreg.REG_SZ,
+    )
+    raw_ff = fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, ff_key, "Preferences")
+    assert raw_ff is not None
+    assert "network.http.http3.enable" in json.loads("\n".join(raw_ff[0]))
+    assert fake_registry.has_key(winreg.HKEY_LOCAL_MACHINE, browser_policies.FIREFOX_DOH_SUBKEY)
+
+    # 3. Toggle QUIC=False and DoH=False -> immediately removed while WebRTC stays ON
+    browser_policies.enable_browser_policies(
+        BrowserPolicyOptions(disable_quic=False, disable_doh=False),
+        store=store,
+        installed=installed,
+    )
+    assert fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "QuicAllowed") is None
+    assert (
+        fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "DnsOverHttpsMode") is None
+    )
+    assert browser_policies.is_chromium_policy_active("Chrome") is True
+    raw_ff2 = fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, ff_key, "Preferences")
+    assert raw_ff2 is not None
+    assert "network.http.http3.enable" not in json.loads("\n".join(raw_ff2[0]))
+    assert not fake_registry.has_key(winreg.HKEY_LOCAL_MACHINE, browser_policies.FIREFOX_DOH_SUBKEY)
+
+    # 4. Re-enable QUIC=True and then full disable -> everything cleaned including QuicAllowed
+    browser_policies.enable_browser_policies(
+        BrowserPolicyOptions(disable_quic=True, disable_doh=False),
+        store=store,
+        installed=installed,
+    )
+    browser_policies.disable_browser_policies(store=store)
+    assert fake_registry.get_value(winreg.HKEY_LOCAL_MACHINE, chrome_key, "QuicAllowed") is None
+    assert not fake_registry.has_key(winreg.HKEY_LOCAL_MACHINE, chrome_key)
+    assert not fake_registry.has_key(winreg.HKEY_LOCAL_MACHINE, ff_key)
+
+
+def test_detect_installed_browsers_uses_hklm_app_paths_not_localappdata(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_registry: FakeRegistry,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "pf"))
+    monkeypatch.setenv("PROGRAMFILES(X86)", str(tmp_path / "pf86"))
+    local_chrome = tmp_path / "local" / "Google" / "Chrome" / "Application" / "chrome.exe"
+    local_chrome.parent.mkdir(parents=True)
+    local_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    fake_registry.seed_key(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+    )
+    detected = browser_policies.detect_installed_browsers()
+    assert detected["Edge"] is True
+    assert detected["Chrome"] is False

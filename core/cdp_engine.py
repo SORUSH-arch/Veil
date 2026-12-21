@@ -585,6 +585,7 @@ class CDPEngine:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._sessions: set[str] = set()
+        self._session_types: dict[str, str] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._script_ids: dict[str, str] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -604,7 +605,7 @@ class CDPEngine:
                 daemon=True,
             )
             self._thread.start()
-        self._ready.wait(timeout=4.0)
+        self._ready.wait(timeout=12.0)
         return self._connected
 
     def _ensure_connected(self) -> bool:
@@ -671,6 +672,7 @@ class CDPEngine:
                     self._connected = False
                     self._transport = None
                     self._sessions.clear()
+                    self._session_types.clear()
                     self._session_locks.clear()
                     self._script_ids.clear()
                     for fut in list(self._pending.values()):
@@ -694,6 +696,8 @@ class CDPEngine:
         method: str,
         params: dict[str, Any] | None = None,
         session_id: str | None = None,
+        *,
+        timeout: float = 3.0,
     ) -> dict[str, Any]:
         if self._transport is None or self._loop is None:
             raise ConnectionError("CDP transport is not connected")
@@ -707,7 +711,7 @@ class CDPEngine:
         self._pending[msg_id] = fut
         await self._transport.send_json(payload)
         try:
-            res = await asyncio.wait_for(fut, timeout=3.0)
+            res = await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending.pop(msg_id, None)
         if "error" in res:
@@ -720,10 +724,11 @@ class CDPEngine:
                 await transport.connect()
             self._transport = transport
             reader = self._spawn_task(self._reader_loop(transport))
-            await self._send("Target.setDiscoverTargets", {"discover": True})
+            await self._send("Target.setDiscoverTargets", {"discover": True}, timeout=10.0)
             await self._send(
                 "Target.setAutoAttach",
                 {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+                timeout=10.0,
             )
             with self._conn_lock:
                 if gen == self._generation:
@@ -760,12 +765,14 @@ class CDPEngine:
                 ttype = target_info.get("type") if isinstance(target_info, dict) else None
                 if isinstance(sid, str) and ttype in _ATTACHABLE_TARGET_TYPES:
                     self._sessions.add(sid)
+                    self._session_types[sid] = str(ttype)
                     if self._info is not None:
-                        self._spawn_task(self._apply_to_session(sid, self._info, ttype))
+                        self._spawn_task(self._apply_to_session(sid, self._info, str(ttype)))
             elif method == "Target.detachedFromTarget":
                 sid = params.get("sessionId")
                 if isinstance(sid, str):
                     self._sessions.discard(sid)
+                    self._session_types.pop(sid, None)
                     self._session_locks.pop(sid, None)
                     self._script_ids.pop(sid, None)
 
@@ -841,7 +848,8 @@ class CDPEngine:
         sessions = list(self._sessions)
         synced = 0
         for sid in sessions:
-            if await self._apply_to_session(sid, info):
+            ttype = self._session_types.get(sid, "page")
+            if await self._apply_to_session(sid, info, ttype):
                 synced += 1
         return synced
 

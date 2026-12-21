@@ -92,6 +92,15 @@ class _FakeCDPTransport:
                     },
                 }
             )
+            await self._incoming.put(
+                {
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "sid-worker",
+                        "targetInfo": {"type": "service_worker", "targetId": "t-2"},
+                    },
+                }
+            )
             return
         if method == "Page.addScriptToEvaluateOnNewDocument":
             self._script_counter += 1
@@ -126,16 +135,21 @@ def test_cdp_engine_serializes_session_and_closes_cleanly() -> None:
         provider="get.geojs.io",
     )
     count, msg = engine.sync_all_tabs(info)
-    assert count == 1
+    assert count == 2
     assert "de-DE" in msg
 
     # Syncing again must remove previous script ID before adding new one (no leaked scripts).
     count2, _ = engine.sync_all_tabs(info)
-    assert count2 == 1
+    assert count2 == 2
     removes = [
         m for m in transport.sent if m.get("method") == "Page.removeScriptToEvaluateOnNewDocument"
     ]
     assert len(removes) >= 1
+
+    # Service worker session must receive TZ override without invalid Page.enable calls.
+    worker_methods = [m.get("method") for m in transport.sent if m.get("sessionId") == "sid-worker"]
+    assert "Emulation.setTimezoneOverride" in worker_methods
+    assert "Page.enable" not in worker_methods
 
     engine.close()
     assert engine._connected is False

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import secrets
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +19,8 @@ from core.win_timezone import (
     iana_to_windows_tz,
     load_bundled_cldr_map,
 )
+
+MAX_DNS_PROBE_BYTES = 65_536
 
 KNOWN_PUBLIC_DNS_ASNS: dict[int, str] = {
     13335: "Cloudflare",
@@ -132,6 +137,57 @@ def _org_tokens_overlap(a: str, b: str) -> bool:
     return bool(toks_a & toks_b)
 
 
+def _default_dns_probe(
+    *,
+    transport: httpx.BaseTransport | None = None,
+    resolve_fn: Callable[[str, Any], Any] = socket.getaddrinfo,
+) -> list[dict[str, Any]]:
+    """Query active recursive DNS resolvers via bash.ws randomized subdomain reflector."""
+    test_id = secrets.token_hex(8)
+    for idx in range(1, 5):
+        with contextlib.suppress(OSError):
+            resolve_fn(f"{idx}.{test_id}.bash.ws", None)
+
+    kwargs: dict[str, Any] = {
+        "timeout": 4.0,
+        "trust_env": False,
+        "follow_redirects": False,
+        "headers": {"User-Agent": "Veil/2.0", "Accept": "application/json"},
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+
+    with httpx.Client(**kwargs) as client:
+        resp = client.get(f"https://bash.ws/dnsleak/test/{test_id}?json")
+        resp.raise_for_status()
+        raw = resp.content
+        if len(raw) > MAX_DNS_PROBE_BYTES:
+            raise ValueError(f"DNS reflector response exceeds {MAX_DNS_PROBE_BYTES} bytes")
+        data = json.loads(raw.decode("utf-8"))
+
+    if not isinstance(data, list):
+        return []
+
+    resolvers: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict) or item.get("type") != "dns":
+            continue
+        ip = str(item.get("ip") or "").strip()
+        if not ip:
+            continue
+        cc = str(item.get("country") or item.get("country_code") or "").strip().upper()
+        org = str(item.get("asn") or item.get("org") or "").strip()
+        asn_num: int | None = None
+        if isinstance(item.get("asn"), int):
+            asn_num = item["asn"]
+        elif isinstance(org, str) and org.upper().startswith("AS"):
+            first = org.split()[0][2:]
+            if first.isdigit():
+                asn_num = int(first)
+        resolvers.append({"ip": ip, "country_code": cc, "org": org, "asn": asn_num})
+    return resolvers
+
+
 def check_dns_resolvers(
     exit_info: ExitInfo | None,
     *,
@@ -151,17 +207,10 @@ def check_dns_resolvers(
             ),
         )
 
-    if probe_fn is None:
-        return DiagnosticCheck(
-            key="dns",
-            title="DNS Resolver Check",
-            status="warn",
-            summary="Inconclusive — DNS reflector endpoint not configured",
-            detail="Configure or enable a DNS leak reflector probe to test recursive resolvers.",
-        )
+    fn = probe_fn if probe_fn is not None else _default_dns_probe
 
     try:
-        resolvers = probe_fn()
+        resolvers = fn()
     except Exception as exc:
         return DiagnosticCheck(
             key="dns",
@@ -378,6 +427,16 @@ def check_local_integrity(
     elif (wfp.get("vpn_coexistence") or {}).get("conflict"):
         notes.append(f"Kill Switch: Managed by {wfp['vpn_coexistence'].get('managed_by')}")
 
+    transitions = backend_status.get("ipv6_transitions") or {}
+    inactive_states = {"", "offline", "disabled", "default", "unknown", "error"}
+    active_transitions = [
+        f"{name}={state}"
+        for name, state in transitions.items()
+        if str(state).strip().lower() not in inactive_states
+    ]
+    if active_transitions:
+        notes.append("IPv6 transition active: " + ", ".join(active_transitions))
+
     if issues:
         return DiagnosticCheck(
             key="integrity",
@@ -386,6 +445,15 @@ def check_local_integrity(
             summary="Hosts or policy drift detected",
             detail="; ".join(issues),
             fix_action="reapply_hosts",
+        )
+    if active_transitions:
+        return DiagnosticCheck(
+            key="integrity",
+            title="Local Layer Integrity",
+            status="warn",
+            summary="Active IPv6 transition interface detected",
+            detail=" | ".join(notes),
+            fix_action="enable_ipv6_guard",
         )
     return DiagnosticCheck(
         key="integrity",

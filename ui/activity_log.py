@@ -37,6 +37,7 @@ class ActivityLogPanel(QWidget):
 
         header = QHBoxLayout()
         self.toggle_btn = QPushButton("▸ Activity Log (0)")
+        self.toggle_btn.setObjectName("logToggle")
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setChecked(False)
         self.toggle_btn.setAccessibleName("Toggle Activity Log")

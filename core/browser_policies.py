@@ -77,25 +77,27 @@ class BrowserPolicyOptions:
     only_installed: bool = True
 
 
+_APP_PATHS_ROOT = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+
+
 def detect_installed_browsers() -> dict[str, bool]:
-    """Detect whether Chrome, Edge, Brave, and Firefox appear installed on Windows."""
+    """Detect installed browsers via Program Files and HKLM App Paths (zero LOCALAPPDATA)."""
     pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
     pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
-    local = os.environ.get("LOCALAPPDATA", "")
 
-    def _any_exists(rel_paths: tuple[str, ...]) -> bool:
-        roots = [r for r in (pf, pf86, local) if r]
+    def _any_exists(rel_paths: tuple[str, ...], exe_name: str) -> bool:
+        roots = [r for r in (pf, pf86) if r]
         for root in roots:
             for rel in rel_paths:
                 if (Path(root) / rel).exists():
                     return True
-        return False
+        return _key_exists(f"{_APP_PATHS_ROOT}\\{exe_name}")
 
     return {
-        "Chrome": _any_exists((r"Google\Chrome\Application\chrome.exe",)),
-        "Edge": _any_exists((r"Microsoft\Edge\Application\msedge.exe",)),
-        "Brave": _any_exists((r"BraveSoftware\Brave-Browser\Application\brave.exe",)),
-        "Firefox": _any_exists((r"Mozilla Firefox\firefox.exe",)),
+        "Chrome": _any_exists((r"Google\Chrome\Application\chrome.exe",), "chrome.exe"),
+        "Edge": _any_exists((r"Microsoft\Edge\Application\msedge.exe",), "msedge.exe"),
+        "Brave": _any_exists((r"BraveSoftware\Brave-Browser\Application\brave.exe",), "brave.exe"),
+        "Firefox": _any_exists((r"Mozilla Firefox\firefox.exe",), "firefox.exe"),
     }
 
 
@@ -175,9 +177,15 @@ def _apply_chromium_browser(
     name: str,
     spec: dict[str, str],
     opts: BrowserPolicyOptions,
+    *,
+    existing_snap: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     subkey = spec["subkey"]
-    key_existed = _key_exists(subkey)
+    key_existed = (
+        bool(existing_snap.get("key_existed", True))
+        if isinstance(existing_snap, dict)
+        else _key_exists(subkey)
+    )
     desired = _build_chromium_desired(spec, opts)
 
     # Clean up legacy incorrect Edge WebRtcIPHandling left by Veil v1.
@@ -185,12 +193,26 @@ def _apply_chromium_browser(
     if legacy_key:
         _delete_value_if_present(subkey, legacy_key)
 
-    snapshot_values: dict[str, dict[str, Any] | None] = {}
+    snapshot_values: dict[str, dict[str, Any] | None] = (
+        dict(existing_snap.get("values") or {}) if isinstance(existing_snap, dict) else {}
+    )
+
+    # Restore any previously Veil-managed values that are now disabled in opts.
+    for val_name in list(snapshot_values):
+        if val_name not in desired:
+            prior = snapshot_values.pop(val_name)
+            if prior is None:
+                _delete_value_if_present(subkey, val_name)
+            else:
+                _write_value(subkey, val_name, prior["value"], int(prior["type"]))
+
+    # Snapshot newly enabled keys before writing; preserve earlier pre-Veil baselines.
     for val_name, (val_data, reg_type) in desired.items():
-        prev = _read_value(subkey, val_name)
-        snapshot_values[val_name] = (
-            {"value": prev[0], "type": prev[1]} if prev is not None else None
-        )
+        if val_name not in snapshot_values:
+            prev = _read_value(subkey, val_name)
+            snapshot_values[val_name] = (
+                {"value": prev[0], "type": prev[1]} if prev is not None else None
+            )
         _write_value(subkey, val_name, val_data, reg_type)
 
     return {
@@ -201,26 +223,52 @@ def _apply_chromium_browser(
     }
 
 
-def _apply_firefox(opts: BrowserPolicyOptions) -> dict[str, Any]:
-    root_existed = _key_exists(FIREFOX_POLICY_PATH)
-    doh_existed = _key_exists(FIREFOX_DOH_SUBKEY)
-    loc_existed = _key_exists(FIREFOX_LOC_SUBKEY)
+def _apply_firefox(
+    opts: BrowserPolicyOptions,
+    *,
+    existing_snap: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     perm_parent = r"SOFTWARE\Policies\Mozilla\Firefox\Permissions"
-    perm_existed = _key_exists(perm_parent)
+    if isinstance(existing_snap, dict):
+        root_existed = bool(existing_snap.get("root_existed", True))
+        perm_existed = bool(existing_snap.get("perm_existed", True))
+        doh_existed = bool(existing_snap.get("doh_existed", True))
+        loc_existed = bool(existing_snap.get("loc_existed", True))
+        root_snapshot: dict[str, dict[str, Any] | None] = dict(
+            existing_snap.get("root_values") or {}
+        )
+        prefs_existed = bool(existing_snap.get("prefs_existed", False))
+        prefs_baseline: dict[str, Any] = dict(existing_snap.get("prefs_baseline") or {})
+        doh_snapshot: dict[str, dict[str, Any] | None] = dict(existing_snap.get("doh_values") or {})
+        loc_snapshot: dict[str, dict[str, Any] | None] = dict(existing_snap.get("loc_values") or {})
+    else:
+        root_existed = _key_exists(FIREFOX_POLICY_PATH)
+        perm_existed = _key_exists(perm_parent)
+        doh_existed = _key_exists(FIREFOX_DOH_SUBKEY)
+        loc_existed = _key_exists(FIREFOX_LOC_SUBKEY)
+        root_snapshot = {}
+        _, prefs_existed = _read_firefox_prefs_json()
+        prefs_baseline = {}
+        doh_snapshot = {}
+        loc_snapshot = {}
 
-    root_snapshot: dict[str, dict[str, Any] | None] = {}
+    desired_root: dict[str, tuple[int, int]] = {}
     if opts.disable_network_prediction:
-        prev = _read_value(FIREFOX_POLICY_PATH, "NetworkPrediction")
-        root_snapshot["NetworkPrediction"] = {"value": prev[0], "type": prev[1]} if prev else None
-        _write_value(FIREFOX_POLICY_PATH, "NetworkPrediction", 0, winreg.REG_DWORD)
-
+        desired_root["NetworkPrediction"] = (0, winreg.REG_DWORD)
     if opts.disable_telemetry:
-        prev = _read_value(FIREFOX_POLICY_PATH, "DisableTelemetry")
-        root_snapshot["DisableTelemetry"] = {"value": prev[0], "type": prev[1]} if prev else None
-        _write_value(FIREFOX_POLICY_PATH, "DisableTelemetry", 1, winreg.REG_DWORD)
+        desired_root["DisableTelemetry"] = (1, winreg.REG_DWORD)
+
+    for vname in list(root_snapshot):
+        if vname not in desired_root:
+            _restore_value_map(FIREFOX_POLICY_PATH, {vname: root_snapshot.pop(vname)})
+    for vname, (vval, vtype) in desired_root.items():
+        if vname not in root_snapshot:
+            prev = _read_value(FIREFOX_POLICY_PATH, vname)
+            root_snapshot[vname] = {"value": prev[0], "type": prev[1]} if prev else None
+        _write_value(FIREFOX_POLICY_PATH, vname, vval, vtype)
 
     # Merge Preferences JSON so existing user/enterprise Firefox prefs are preserved.
-    existing_prefs, prefs_existed = _read_firefox_prefs_json()
+    existing_prefs, _ = _read_firefox_prefs_json()
     desired_prefs: dict[str, dict[str, Any]] = {}
     if opts.webrtc_block:
         desired_prefs.update(FIREFOX_WEBRTC_PREFS)
@@ -231,31 +279,58 @@ def _apply_firefox(opts: BrowserPolicyOptions) -> dict[str, Any]:
             "Type": "boolean",
         }
 
-    prefs_baseline: dict[str, Any] = {}
-    if desired_prefs:
-        for pref_key, pref_spec in desired_prefs.items():
-            prefs_baseline[pref_key] = existing_prefs.get(pref_key)
-            existing_prefs[pref_key] = pref_spec
-        _write_value(
-            FIREFOX_POLICY_PATH,
-            "Preferences",
-            [json.dumps(existing_prefs, sort_keys=True)],
-            winreg.REG_MULTI_SZ,
-        )
+    prefs_changed = False
+    for pref_key in list(prefs_baseline):
+        if pref_key not in desired_prefs:
+            prior_spec = prefs_baseline.pop(pref_key)
+            if prior_spec is None:
+                existing_prefs.pop(pref_key, None)
+            else:
+                existing_prefs[pref_key] = prior_spec
+            prefs_changed = True
 
-    doh_snapshot: dict[str, dict[str, Any] | None] = {}
+    for pref_key, pref_spec in desired_prefs.items():
+        if pref_key not in prefs_baseline:
+            prefs_baseline[pref_key] = existing_prefs.get(pref_key)
+        existing_prefs[pref_key] = pref_spec
+        prefs_changed = True
+
+    if prefs_changed:
+        if existing_prefs:
+            _write_value(
+                FIREFOX_POLICY_PATH,
+                "Preferences",
+                [json.dumps(existing_prefs, sort_keys=True)],
+                winreg.REG_MULTI_SZ,
+            )
+        elif not prefs_existed:
+            _delete_value_if_present(FIREFOX_POLICY_PATH, "Preferences")
+
     if opts.disable_doh:
         for vname, vval in (("Enabled", 0), ("Locked", 1)):
-            prev = _read_value(FIREFOX_DOH_SUBKEY, vname)
-            doh_snapshot[vname] = {"value": prev[0], "type": prev[1]} if prev else None
+            if vname not in doh_snapshot:
+                prev = _read_value(FIREFOX_DOH_SUBKEY, vname)
+                doh_snapshot[vname] = {"value": prev[0], "type": prev[1]} if prev else None
             _write_value(FIREFOX_DOH_SUBKEY, vname, vval, winreg.REG_DWORD)
+    elif doh_snapshot:
+        _restore_value_map(FIREFOX_DOH_SUBKEY, doh_snapshot)
+        doh_snapshot.clear()
+        if not doh_existed:
+            _delete_key_if_empty(FIREFOX_DOH_SUBKEY)
 
-    loc_snapshot: dict[str, dict[str, Any] | None] = {}
     if opts.block_geolocation:
         for vname, vval in (("BlockNewRequests", 1), ("Locked", 1)):
-            prev = _read_value(FIREFOX_LOC_SUBKEY, vname)
-            loc_snapshot[vname] = {"value": prev[0], "type": prev[1]} if prev else None
+            if vname not in loc_snapshot:
+                prev = _read_value(FIREFOX_LOC_SUBKEY, vname)
+                loc_snapshot[vname] = {"value": prev[0], "type": prev[1]} if prev else None
             _write_value(FIREFOX_LOC_SUBKEY, vname, vval, winreg.REG_DWORD)
+    elif loc_snapshot:
+        _restore_value_map(FIREFOX_LOC_SUBKEY, loc_snapshot)
+        loc_snapshot.clear()
+        if not loc_existed:
+            _delete_key_if_empty(FIREFOX_LOC_SUBKEY)
+        if not perm_existed:
+            _delete_key_if_empty(perm_parent)
 
     return {
         "root_existed": root_existed,
@@ -367,20 +442,43 @@ def enable_browser_policies(
     st = _get_store(store)
     detected = installed if installed is not None else detect_installed_browsers()
 
-    baseline: dict[str, Any] = {"chromium": {}, "firefox": None}
+    existing_entry = st.get_subsystem("browser_policies")
+    existing_baseline = (
+        existing_entry.get("baseline")
+        if isinstance(existing_entry, dict)
+        and existing_entry.get("applied")
+        and existing_entry.get("veil_owned")
+        and isinstance(existing_entry.get("baseline"), dict)
+        else None
+    )
+    existing_chromium: dict[str, Any] = (
+        dict(existing_baseline.get("chromium") or {}) if existing_baseline else {}
+    )
+    existing_firefox: dict[str, Any] | None = (
+        existing_baseline.get("firefox")
+        if existing_baseline and isinstance(existing_baseline.get("firefox"), dict)
+        else None
+    )
+
+    baseline: dict[str, Any] = {"chromium": dict(existing_chromium), "firefox": existing_firefox}
     applied_names: list[str] = []
 
     for name, spec in CHROMIUM_BROWSERS.items():
         if opts.only_installed and not detected.get(name, False):
             continue
-        baseline["chromium"][name] = _apply_chromium_browser(name, spec, opts)
+        baseline["chromium"][name] = _apply_chromium_browser(
+            name, spec, opts, existing_snap=existing_chromium.get(name)
+        )
         applied_names.append(name)
 
     if not opts.only_installed or detected.get("Firefox", False):
-        baseline["firefox"] = _apply_firefox(opts)
+        baseline["firefox"] = _apply_firefox(opts, existing_snap=existing_firefox)
         applied_names.append("Firefox")
 
-    st.record_apply("browser_policies", baseline, veil_owned=True)
+    if existing_baseline is not None:
+        st.update_baseline("browser_policies", baseline)
+    else:
+        st.record_apply("browser_policies", baseline, veil_owned=True)
     if not applied_names:
         return "No supported browsers detected; no registry policies written."
     return (

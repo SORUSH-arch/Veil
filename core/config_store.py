@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
@@ -31,6 +31,7 @@ class UserConfig:
     lan_exclusion: bool = True
     lan_mdns_allow: bool = False
     custom_lan_cidrs: list[str] = field(default_factory=list)
+    vpn_app_paths: list[str] = field(default_factory=list)
     provider_order: list[str] = field(default_factory=lambda: list(KNOWN_PROVIDERS))
     electron_apps: list[str] = field(default_factory=lambda: ["ChatGPT", "Claude"])
     start_minimized: bool = True
@@ -53,6 +54,21 @@ class UserConfig:
             net = ipaddress.ip_network(raw_cidr.strip(), strict=False)
             validated_cidrs.append(str(net))
         self.custom_lan_cidrs = validated_cidrs
+
+        validated_apps: list[str] = []
+        for raw_app in self.vpn_app_paths:
+            if not isinstance(raw_app, str):
+                raise ValueError(f"VPN app path must be a string: {raw_app!r}")
+            cleaned = raw_app.strip()
+            if not cleaned:
+                continue
+            if ".." in cleaned or any(ord(c) < 32 for c in cleaned):
+                raise ValueError(f"Invalid characters in VPN app path: {raw_app!r}")
+            p = PureWindowsPath(cleaned)
+            if not p.is_absolute() or p.suffix.lower() != ".exe":
+                raise ValueError(f"VPN app path must be an absolute .exe path: {raw_app!r}")
+            validated_apps.append(str(p))
+        self.vpn_app_paths = validated_apps
 
         if not self.provider_order:
             raise ValueError("provider_order cannot be empty")

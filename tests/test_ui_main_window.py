@@ -192,6 +192,13 @@ def test_presets_esc_hide_and_plaintext_labels(
     assert win.std_preset_btn.isChecked() is False
     assert win.quic_disable_chk.isChecked() is True
 
+    # Switching Strict -> Standard must also uncheck IPv6 and return cleanly to Standard
+    win.apply_preset("standard")
+    qtbot.waitUntil(lambda: not backend.ks_active and not backend.ipv6_active, timeout=3000)
+    assert win.preset_badge_lbl.text() == "Standard"
+    assert win.std_preset_btn.isChecked() is True
+    assert win.strict_preset_btn.isChecked() is False
+
     # Toggle TZ off -> switches to Custom
     win.tz_chk.setChecked(False)
     assert win.preset_badge_lbl.text() == "Custom"
@@ -236,6 +243,10 @@ def test_pause_countdown_and_health_pill_fix_action(
     win._on_pause_tick()
     assert win._pause_remaining_sec == 899
     assert "14:59" in win.shield_banner.title_lbl.text()
+
+    # Extending pause by +5 min adds 300s instead of shrinking to 300s
+    win._on_extend_pause(300)
+    qtbot.waitUntil(lambda: win._pause_remaining_sec == 1199, timeout=3000)
 
     # Resume clears pause state
     win._on_resume_pause()
@@ -325,6 +336,13 @@ def test_banner_layer_count_matches_active_health_pills(
     assert win.health_pills.active_count() == 3
     assert win.shield_banner.title_lbl.text() == "Protected (3 active layers)"
 
+    # Enabling WebRTC firewall activates the 8th symmetric health pill and increments banner count
+    win.last_backend_status["webrtc_firewall"] = True
+    win._refresh_overall_shield_ui()
+    assert len(win.health_pills.PILL_KEYS) == 8
+    assert win.health_pills.active_count() == 4
+    assert win.shield_banner.title_lbl.text() == "Protected (4 active layers)"
+
 
 def test_preset_indicator_syncs_with_actual_toggles_not_stale_config(
     qtbot: Any,
@@ -371,6 +389,8 @@ def test_dark_mode_checkbox_indicator_and_overview_fits_without_scrollbar(
     qtbot: Any,
     veil_window: tuple[VeilMainWindow, _FakePrivilegedBackend],
 ) -> None:
+    import re
+
     from ui.theme import build_adaptive_stylesheet
 
     qss_dark = build_adaptive_stylesheet(dark=True, accent="#2563eb")
@@ -378,6 +398,11 @@ def test_dark_mode_checkbox_indicator_and_overview_fits_without_scrollbar(
     assert "QCheckBox::indicator:checked" in qss_dark
     assert "background-color: #2563eb" in qss_dark
     assert "check_mark.png" in qss_dark
+
+    # Ensure no fractional layout lengths (Qt 6.12 QSS drops decimal padding/border/margin/spacing).
+    for prop in ("padding", "margin", "border", "spacing"):
+        matches = re.findall(rf"{prop}[^;}}]*\d+\.\d+(?:px|pt)", qss_dark)
+        assert matches == [], f"Fractional QSS layout length found for {prop}: {matches}"
 
     qss_bright = build_adaptive_stylesheet(dark=True, accent="#60cdff")
     assert qss_bright.count("{") == qss_bright.count("}")
@@ -406,6 +431,14 @@ def test_dark_mode_checkbox_indicator_and_overview_fits_without_scrollbar(
     )
     assert blue_px > 100, f"Expected accent-filled checked box, got blue_px={blue_px}"
     assert white_px > 10, f"Expected visible checkmark stroke, got white_px={white_px}"
+
+    # Verify GroupBox titles do not overlap the first checkbox and button/tab padding is active.
+    assert win.tz_chk.geometry().top() >= 22, f"tz_chk overlaps title: {win.tz_chk.geometry()}"
+    assert win.policy_chk.geometry().top() >= 22, (
+        f"policy_chk overlaps title: {win.policy_chk.geometry()}"
+    )
+    assert win.std_preset_btn.sizeHint().height() >= 22
+    assert win.tabs.tabBar().sizeHint().height() >= 24
 
     scroll = win.tabs.widget(0)
     assert scroll is not None

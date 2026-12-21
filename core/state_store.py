@@ -198,6 +198,16 @@ class StateStore:
             self._save_unlocked(data)
             return entry
 
+    def update_baseline(self, subsystem: str, baseline: Any) -> None:
+        """Atomically update the baseline dict on an already-applied subsystem."""
+        with self._locked():
+            data = self._load_unlocked()
+            entry = data["subsystems"].get(subsystem)
+            if not isinstance(entry, dict) or not entry.get("applied"):
+                return
+            entry["baseline"] = baseline
+            self._save_unlocked(data)
+
     def get_subsystem(self, subsystem: str) -> dict[str, Any] | None:
         with self._locked():
             data = self._load_unlocked()

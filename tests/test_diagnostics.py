@@ -178,3 +178,44 @@ def test_local_integrity_and_full_report() -> None:
     )
     assert report.overall == "pass"
     assert len(report.checks) == 4
+
+
+def test_default_dns_probe_parses_bash_ws_and_ipv6_transition_warns() -> None:
+    import json
+
+    import httpx
+
+    from core.diagnostics import _default_dns_probe
+
+    resolved_hosts: list[str] = []
+
+    def _fake_resolve(host: str, _port: object) -> list[object]:
+        resolved_hosts.append(host)
+        return []
+
+    payload = [
+        {"ip": "185.220.101.1", "country": "DE", "asn": "AS198093 Mullvad", "type": "ip"},
+        {"ip": "1.1.1.1", "country": "US", "asn": "AS13335 Cloudflare, Inc.", "type": "dns"},
+        {"ip": "185.220.101.2", "country": "DE", "asn": "AS198093 Mullvad VPN", "type": "dns"},
+    ]
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, content=json.dumps(payload).encode("utf-8"))
+    )
+    resolvers = _default_dns_probe(transport=transport, resolve_fn=_fake_resolve)
+    assert len(resolved_hosts) == 4
+    assert len(resolvers) == 2
+    assert resolvers[0]["asn"] == 13335
+    assert resolvers[1]["country_code"] == "DE"
+
+    # Active Teredo transition must trigger a warn in local integrity check
+    tr_check = check_local_integrity(
+        {
+            "hosts_blocker": False,
+            "browser_policies": {},
+            "wfp": {},
+            "ipv6_transitions": {"teredo": "qualified", "6to4": "default", "isatap": "default"},
+        }
+    )
+    assert tr_check.status == "warn"
+    assert tr_check.fix_action == "enable_ipv6_guard"
+    assert "teredo=qualified" in tr_check.detail

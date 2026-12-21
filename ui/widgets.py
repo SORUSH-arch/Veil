@@ -67,7 +67,7 @@ class ShieldBanner(QFrame):
 
     def set_state(self, state: str, title: str, subtitle: str, *, paused: bool = False) -> None:
         color = STATE_COLORS.get(state, STATE_COLORS["unprotected"])
-        self.setStyleSheet(f"ShieldBanner {{ border: 1.5px solid {color}; border-radius: 8px; }}")
+        self.setStyleSheet(f"ShieldBanner {{ border: 2px solid {color}; border-radius: 8px; }}")
         self.icon_lbl.setPixmap(make_tray_state_icon(state, size=28).pixmap(28, 28))
         self.title_lbl.setText(title)
         self.subtitle_lbl.setText(subtitle)
@@ -127,7 +127,7 @@ class ErrorBanner(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setStyleSheet("ErrorBanner { border: 1.5px solid #ef4444; border-radius: 6px; }")
+        self.setStyleSheet("ErrorBanner { border: 2px solid #ef4444; border-radius: 6px; }")
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 6, 8, 6)
         self.msg_lbl = plain_label("", parent=self)
@@ -193,6 +193,7 @@ class HealthPillBar(QWidget):
         ("hosts", "Hosts"),
         ("browsers", "Browsers"),
         ("location", "Location"),
+        ("webrtc", "WebRTC"),
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -232,11 +233,11 @@ class HealthPillBar(QWidget):
             btn.setToolTip(f"{title} protection is active.")
         elif state == "degraded":
             btn.setText(label_override or f"! {title}: Fix")
-            btn.setStyleSheet("border: 1.5px solid #f59e0b; font-weight: 600;")
+            btn.setStyleSheet("border: 2px solid #f59e0b; font-weight: 600;")
             btn.setToolTip(f"{title} drifted or mismatched — click to fix.")
         elif state == "failed":
             btn.setText(label_override or f"✕ {title}: Fix")
-            btn.setStyleSheet("border: 1.5px solid #ef4444; font-weight: 600;")
+            btn.setStyleSheet("border: 2px solid #ef4444; font-weight: 600;")
             btn.setToolTip(f"{title} failed — click to retry.")
         else:
             btn.setText(label_override or f"○ {title}: Off")

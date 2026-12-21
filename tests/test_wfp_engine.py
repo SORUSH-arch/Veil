@@ -33,6 +33,7 @@ class _FakeWFPDriver:
         self.opened_flags: list[int] = []
         self.closed_handles: list[int] = []
         self.tx_events: list[str] = []
+        self.installed_sublayers: list[uuid.UUID] = []
         self.installed_filters: list[WFPFilterSpec] = []
         self._next_handle = 100
 
@@ -56,8 +57,11 @@ class _FakeWFPDriver:
         del handle
         self.tx_events.append("abort")
 
-    def install_sublayer(self, handle: int, sublayer_guid: uuid.UUID, name: str) -> None:
-        del handle, sublayer_guid, name
+    def install_sublayer(
+        self, handle: int, sublayer_guid: uuid.UUID, name: str, *, weight: int = 0xFFFF
+    ) -> None:
+        del handle, name, weight
+        self.installed_sublayers.append(sublayer_guid)
 
     def add_filter(self, handle: int, sublayer_guid: uuid.UUID, spec: WFPFilterSpec) -> int:
         del handle, sublayer_guid
@@ -283,3 +287,43 @@ def test_wfp_data_types_and_x64_struct_layouts_match_windows_sdk() -> None:
         assert wfp_engine._FWPM_FILTER0.reserved.offset == 168
         assert wfp_engine._FWPM_FILTER0.filterId.offset == 176
         assert wfp_engine._FWPM_FILTER0.effectiveWeight.offset == 184
+
+
+def test_wfp_distinct_sublayers_auto_luid_and_anti_blackhole_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(wfp_engine, "is_admin", lambda: True)
+    assert wfp_engine.VEIL_WFP_SUBLAYER_GUID != wfp_engine.VEIL_WFP_IPV6_SUBLAYER_GUID
+
+    # Tunnel mode with no detected VPN LUID and no app paths must refuse to avoid blackhole.
+    drv_empty = _FakeWFPDriver()
+    eng_empty = WFPEngine(
+        driver=drv_empty,
+        store=StateStore(tmp_path / "empty.json"),
+        detect_vpn_luid=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="No active VPN tunnel interface"):
+        eng_empty.enable_kill_switch(mode="tunnel")
+    with pytest.raises(RuntimeError, match="allowlisted proxy executable"):
+        eng_empty.enable_kill_switch(mode="proxy_app_allowlist")
+
+    # Auto-detected VPN LUID permits tunnel in both Kill Switch and IPv6 Guard with distinct GUIDs.
+    drv = _FakeWFPDriver()
+    eng = WFPEngine(
+        driver=drv,
+        store=StateStore(tmp_path / "ok.json"),
+        detect_vpn_luid=lambda: 0x0035008000000000,
+    )
+    res_ks = eng.enable_kill_switch(mode="tunnel")
+    res_v6 = eng.enable_ipv6_guard(allow_tunneled_v6=True)
+    assert res_ks["enabled"] is True
+    assert res_ks["vpn_luid"] == 0x0035008000000000
+    assert res_v6["enabled"] is True
+    assert res_v6["vpn_luid"] == 0x0035008000000000
+    assert drv.installed_sublayers == [
+        wfp_engine.VEIL_WFP_SUBLAYER_GUID,
+        wfp_engine.VEIL_WFP_IPV6_SUBLAYER_GUID,
+    ]
+    cond_vals = {v for f in drv.installed_filters for _k, v in f.conditions}
+    assert str(0x0035008000000000) in cond_vals
