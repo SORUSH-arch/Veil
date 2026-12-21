@@ -338,105 +338,105 @@ def test_hosts_common_atomic_write_and_symlink_refusal(tmp_path: Path) -> None:
         write_posix_hosts_atomic(link_path, "127.0.0.1 localhost\n")
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="WindowsPlatformBackend wrapper test")
-def test_windows_platform_backend_satisfies_contract() -> None:
-    from backends.windows.backend import WindowsPlatformBackend
+if sys.platform == "win32":
 
-    class _FakeInner:
-        def __init__(self) -> None:
-            self.active_tz = "Iran Standard Time"
-            self.hosts = False
-            self.bp = False
-            self.fw = False
-            self.smhnr = False
-            self.loc = False
-            self.ks = False
-            self.v6 = False
+    def test_windows_platform_backend_satisfies_contract() -> None:
+        from backends.windows.backend import WindowsPlatformBackend
+        from backends.windows.session import WindowsUserSessionAdapter
 
-        def get_status(self) -> dict[str, Any]:
-            return {
-                "is_admin": True,
-                "active_tz": self.active_tz,
-                "webrtc_firewall": self.fw,
-                "hosts_blocker": self.hosts,
-                "browser_policies": {"Chrome": self.bp},
-                "location_blocked": self.loc,
-                "smhnr_disabled": self.smhnr,
-                "wfp": {
-                    "kill_switch_active": self.ks,
-                    "ipv6_guard_active": self.v6,
-                    "kill_switch_filters": 14 if self.ks else 0,
-                    "vpn_coexistence": {"conflict": False, "managed_by": None},
-                },
-                "pause": {"paused": False, "remaining_sec": 0},
-            }
+        class _FakeInner:
+            def __init__(self) -> None:
+                self.active_tz = "Iran Standard Time"
+                self.hosts = False
+                self.bp = False
+                self.fw = False
+                self.smhnr = False
+                self.loc = False
+                self.ks = False
+                self.v6 = False
 
-        def sync_timezone(self, win_tz_id: str) -> dict[str, Any]:
-            self.active_tz = win_tz_id
-            return {"ok": True, "active_tz": win_tz_id}
+            def get_status(self) -> dict[str, Any]:
+                return {
+                    "is_admin": True,
+                    "active_tz": self.active_tz,
+                    "webrtc_firewall": self.fw,
+                    "hosts_blocker": self.hosts,
+                    "browser_policies": {"Chrome": self.bp},
+                    "location_blocked": self.loc,
+                    "smhnr_disabled": self.smhnr,
+                    "wfp": {
+                        "kill_switch_active": self.ks,
+                        "ipv6_guard_active": self.v6,
+                        "kill_switch_filters": 14 if self.ks else 0,
+                        "vpn_coexistence": {"conflict": False, "managed_by": None},
+                    },
+                    "pause": {"paused": False, "remaining_sec": 0},
+                }
 
-        def restore_timezone(self) -> dict[str, Any]:
-            self.active_tz = "Iran Standard Time"
-            return {"ok": True, "restored_tz": self.active_tz}
+            def sync_timezone(self, win_tz_id: str) -> dict[str, Any]:
+                self.active_tz = win_tz_id
+                return {"ok": True, "active_tz": win_tz_id}
 
-        def set_hosts_blocker(self, enabled: bool) -> dict[str, Any]:
-            self.hosts = enabled
-            return {"ok": True, "enabled": enabled}
+            def restore_timezone(self) -> dict[str, Any]:
+                self.active_tz = "Iran Standard Time"
+                return {"ok": True, "restored_tz": self.active_tz}
 
-        def set_browser_policies(
-            self, enabled: bool, options: dict[str, Any] | None = None
-        ) -> dict[str, Any]:
-            del options
-            self.bp = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_hosts_blocker(self, enabled: bool) -> dict[str, Any]:
+                self.hosts = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def set_smhnr(self, enabled: bool) -> dict[str, Any]:
-            self.smhnr = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_browser_policies(
+                self, enabled: bool, options: dict[str, Any] | None = None
+            ) -> dict[str, Any]:
+                del options
+                self.bp = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def set_location_guard(
-            self, enabled: bool, *, disable_tzautoupdate: bool = False
-        ) -> dict[str, Any]:
-            del disable_tzautoupdate
-            self.loc = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_smhnr(self, enabled: bool) -> dict[str, Any]:
+                self.smhnr = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def set_webrtc_udp_block(self, enabled: bool) -> dict[str, Any]:
-            self.fw = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_location_guard(
+                self, enabled: bool, *, disable_tzautoupdate: bool = False
+            ) -> dict[str, Any]:
+                del disable_tzautoupdate
+                self.loc = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def set_ipv6_guard(
-            self, enabled: bool, *, allow_tunneled_v6: bool = True, vpn_luid: int | None = None
-        ) -> dict[str, Any]:
-            del allow_tunneled_v6, vpn_luid
-            self.v6 = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_webrtc_udp_block(self, enabled: bool) -> dict[str, Any]:
+                self.fw = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def set_kill_switch(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
-            self.ks = enabled
-            return {"ok": True, "enabled": enabled}
+            def set_ipv6_guard(
+                self, enabled: bool, *, allow_tunneled_v6: bool = True, vpn_luid: int | None = None
+            ) -> dict[str, Any]:
+                del allow_tunneled_v6, vpn_luid
+                self.v6 = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
-            return {"paused": True, "remaining_sec": duration_sec}
+            def set_kill_switch(self, enabled: bool, **_kw: Any) -> dict[str, Any]:
+                self.ks = enabled
+                return {"ok": True, "enabled": enabled}
 
-        def resume_network_layers(self) -> dict[str, Any]:
-            return {"paused": False, "remaining_sec": 0}
+            def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
+                return {"paused": True, "remaining_sec": duration_sec}
 
-        def flush_dns(self) -> dict[str, Any]:
-            return {"ok": True}
+            def resume_network_layers(self) -> dict[str, Any]:
+                return {"paused": False, "remaining_sec": 0}
 
-        def restore_all_defaults(self) -> dict[str, Any]:
-            return {"ok": True, "notes": ["All restored"], "errors": []}
+            def flush_dns(self) -> dict[str, Any]:
+                return {"ok": True}
 
-    wrapper = WindowsPlatformBackend(_FakeInner())
-    assert_platform_backend_contract(wrapper)
-    assert wrapper.sync_timezone("Europe/Berlin", country_code="DE")["active_tz"] == (
-        "W. Europe Standard Time"
-    )
-    assert wrapper.sync_timezone("UTC")["active_tz"] == "UTC"
+            def restore_all_defaults(self) -> dict[str, Any]:
+                return {"ok": True, "notes": ["All restored"], "errors": []}
 
-    from backends.windows.session import WindowsUserSessionAdapter
+        wrapper = WindowsPlatformBackend(_FakeInner())
+        assert_platform_backend_contract(wrapper)
+        assert wrapper.sync_timezone("Europe/Berlin", country_code="DE")["active_tz"] == (
+            "W. Europe Standard Time"
+        )
+        assert wrapper.sync_timezone("UTC")["active_tz"] == "UTC"
 
-    session = WindowsUserSessionAdapter()
-    assert isinstance(session, UserSessionAdapter)
-    assert session.capabilities == WINDOWS_CAPABILITIES
+        session = WindowsUserSessionAdapter()
+        assert isinstance(session, UserSessionAdapter)
+        assert session.capabilities == WINDOWS_CAPABILITIES

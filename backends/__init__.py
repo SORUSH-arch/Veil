@@ -24,9 +24,11 @@ def create_platform_backend(
     """Create the active OS PlatformBackend and return (backend, mode_label)."""
     plat = _normalize_platform(platform)
     if plat == "win32":
-        from backends.windows.backend import create_windows_platform_backend
+        if sys.platform == "win32":
+            from backends.windows.backend import create_windows_platform_backend
 
-        return create_windows_platform_backend(prefer_service=prefer_service)
+            return create_windows_platform_backend(prefer_service=prefer_service)
+        raise RuntimeError("Windows PlatformBackend is only supported on Windows.")
     if plat == "linux":
         from backends.linux.backend import create_linux_platform_backend
 
@@ -42,9 +44,11 @@ def create_user_session_adapter(*, platform: str | None = None) -> UserSessionAd
     """Create the active OS unprivileged UserSessionAdapter."""
     plat = _normalize_platform(platform)
     if plat == "win32":
-        from backends.windows.session import WindowsUserSessionAdapter
+        if sys.platform == "win32":
+            from backends.windows.session import WindowsUserSessionAdapter
 
-        return WindowsUserSessionAdapter()
+            return WindowsUserSessionAdapter()
+        raise RuntimeError("Windows UserSessionAdapter is only supported on Windows.")
     if plat == "linux":
         from backends.linux.session import LinuxUserSessionAdapter
 
