@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
 import java.net.InetSocketAddress
@@ -218,8 +219,10 @@ class VeilVpnEngine(
         bridgeUrl: String?
     ): Pair<VpnLocation, VpnServer> {
         if (code.equals("fastest", ignoreCase = true)) {
-            val probed = guardian.probeLocationsConcurrent(locs)
-            _locations.value = probed
+            val candidates = locs.filter { it.free && it.servers.isNotEmpty() }.ifEmpty { locs }
+            val probed = guardian.probeLocationsConcurrent(candidates)
+            val probedByCode = probed.associateBy { it.code }
+            _locations.value = locs.map { probedByCode[it.code] ?: it }
             val fastest = probed.filter { it.free && it.reachable == true && it.rttMs != null }
                 .minByOrNull { it.rttMs ?: Int.MAX_VALUE }
             if (fastest != null && fastest.servers.isNotEmpty()) {
@@ -241,8 +244,9 @@ class VeilVpnEngine(
     private fun verifyProxyEgress(port: Int): String? {
         val client = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(false)
             .build()
         for (url in listOf("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace")) {

@@ -1,5 +1,10 @@
 package dev.veil.android.vpn
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -11,11 +16,13 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SNIHostName
@@ -43,6 +50,8 @@ class VeilSocksProxyServer(
     private var serverSocket: ServerSocket? = null
     private var pool: ExecutorService? = null
     private val udpSockets = CopyOnWriteArraySet<DatagramSocket>()
+    @Volatile
+    private var dohClient: OkHttpClient? = null
 
     val bytesUp = AtomicLong(0L)
     val bytesDown = AtomicLong(0L)
@@ -77,6 +86,9 @@ class VeilSocksProxyServer(
 
     fun stop() {
         running.set(false)
+        val client = dohClient
+        dohClient = null
+        runCatching { client?.connectionPool?.evictAll() }
         runCatching { serverSocket?.close() }
         serverSocket = null
         udpSockets.forEach { runCatching { it.close() } }
@@ -294,32 +306,30 @@ class VeilSocksProxyServer(
             onQueryLogged(qname, true, "sinkhole")
             return buildDnsNxdomain(dnsQuery)
         }
+        val port = boundPort
+        if (port <= 0) return null
         return runCatching {
-            openUpstream(DOH_HOST, 443).use { up ->
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val rawSock = up.socket ?: return@use null
-                val tls = sslFactory.createSocket(rawSock, DOH_HOST, 443, true) as SSLSocket
-                tls.soTimeout = 8_000
-                tls.startHandshake()
-                val reqHead = (
-                    "POST /dns-query HTTP/1.1\r\n" +
-                        "Host: $DOH_HOST\r\n" +
-                        "Content-Type: application/dns-message\r\n" +
-                        "Accept: application/dns-message\r\n" +
-                        "Content-Length: ${dnsQuery.size}\r\n" +
-                        "Connection: close\r\n\r\n"
-                    ).toByteArray(Charsets.US_ASCII)
-                tls.outputStream.write(reqHead)
-                tls.outputStream.write(dnsQuery)
-                tls.outputStream.flush()
-                val rawResp = tls.inputStream.readBytes()
-                val idx = indexOfCrlfCrlf(rawResp)
-                if (idx < 0) return@use null
-                val headTxt = String(rawResp, 0, idx, Charsets.ISO_8859_1)
-                if (!headTxt.substringBefore("\r\n").contains(" 200 ")) return@use null
-                val body = rawResp.copyOfRange(idx + 4, rawResp.size)
+            val client = dohClient ?: synchronized(this) {
+                dohClient ?: OkHttpClient.Builder()
+                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+                    .protocols(listOf(Protocol.HTTP_1_1))
+                    .connectTimeout(8, TimeUnit.SECONDS)
+                    .readTimeout(8, TimeUnit.SECONDS)
+                    .followRedirects(false)
+                    .build()
+                    .also { dohClient = it }
+            }
+            val req = Request.Builder()
+                .url("https://$DOH_HOST/dns-query")
+                .header("Accept", "application/dns-message")
+                .post(dnsQuery.toRequestBody("application/dns-message".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.bytes() ?: return@use null
+                if (body.size < 12) return@use null
                 if (qname != null) onQueryLogged(qname, false, "DoH-VPN")
-                body.takeIf { it.size >= 12 }
+                body
             }
         }.getOrNull()
     }
@@ -413,13 +423,15 @@ class VeilSocksProxyServer(
 
     private fun dialFastlyTls(srv: VpnServer): SSLSocket {
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val targetAddr = srv.resolvedIp ?: srv.hostname
+        val targetIp = srv.resolvedIp
+            ?: InetAddress.getAllByName(srv.hostname).firstOrNull { it is Inet4Address }?.hostAddress
+            ?: srv.hostname
         val sock = factory.createSocket() as SSLSocket
         val params = sock.sslParameters
         params.serverNames = listOf(SNIHostName(srv.hostname))
         params.applicationProtocols = arrayOf("http/1.1")
         sock.sslParameters = params
-        sock.connect(InetSocketAddress(targetAddr, srv.port), 10_000)
+        sock.connect(InetSocketAddress(targetIp, srv.port), 10_000)
         sock.soTimeout = 12_000
         sock.startHandshake()
         sock.soTimeout = 0

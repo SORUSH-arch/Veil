@@ -77,6 +77,8 @@ class VeilVpnProtocolTest {
             assertEquals(2, server.requestCount)
             val req1 = server.takeRequest()
             val req2 = server.takeRequest()
+            assertTrue(req1.requestLine.endsWith("HTTP/1.1"))
+            assertNull(req1.getHeader("User-Agent"))
             assertTrue(req1.getHeader("Authorization")?.startsWith("Hawk id=") == true)
             assertTrue(req2.getHeader("Authorization")?.contains("""ts="1700000500"""") == true)
         } finally {
@@ -103,6 +105,9 @@ class VeilVpnProtocolTest {
                 cacheFile = tempFolder.newFile("servers.json")
             )
             val (pass, quota) = client.fetchPass("access-tok")
+            val req = server.takeRequest()
+            assertTrue(req.requestLine.endsWith("HTTP/1.1"))
+            assertNull(req.getHeader("User-Agent"))
             assertEquals(jwt, pass.token)
             assertTrue(pass.expiresAtMs > pass.notBeforeMs)
             assertFalse(pass.shouldRotate(nowMs = pass.notBeforeMs))
@@ -113,6 +118,44 @@ class VeilVpnProtocolTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `guardian serverlist parses locked flag and fallback uses fastly masque port 2499`() {
+        val raw = """
+            {
+              "data": [
+                {
+                  "code": "DE",
+                  "name": "Germany",
+                  "locked": false,
+                  "servers": [{"hostname": "muc139.m1.fastly-masque.net", "port": 2499}]
+                },
+                {
+                  "code": "NL",
+                  "name": "Netherlands",
+                  "locked": true,
+                  "servers": [{"hostname": "ams123.m1.fastly-masque.net", "port": 2499}]
+                },
+                {
+                  "code": "REC",
+                  "name": "Recommended",
+                  "locked": true,
+                  "servers": [{"hostname": "p.m1.fastly-masque.net", "port": 2499}]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = GuardianClient.parseServerListJson(raw).associateBy { it.code }
+        assertTrue(parsed["DE"]?.free == true)
+        assertTrue(parsed["NL"]?.free == false)
+        assertTrue(parsed["REC"]?.free == true)
+        assertTrue(GuardianClient.FALLBACK_LOCATIONS.size >= 6)
+        assertTrue(
+            GuardianClient.FALLBACK_LOCATIONS.all { loc ->
+                loc.servers.all { it.hostname.endsWith(".m1.fastly-masque.net") && it.port == 2499 }
+            }
+        )
     }
 
     @Test

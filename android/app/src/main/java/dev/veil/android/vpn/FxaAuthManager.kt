@@ -9,6 +9,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
@@ -138,7 +139,6 @@ class FxaAuthManager(
                 .url(url)
                 .header("Authorization", hawk)
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
                 .post(bodyBytes.toRequestBody("application/json".toMediaType()))
                 .build()
 
@@ -160,6 +160,12 @@ class FxaAuthManager(
                     retryTs = serverTime
                 } else if (errno == 110) {
                     throw FxaAuthException("Mozilla session expired. Please sign in again.", errno = 110, statusCode = resp.code)
+                } else if (resp.code == 406) {
+                    throw FxaAuthException(
+                        "Mozilla's edge rejected OAuth request (HTTP 406). Switch networks or configure a Cloudflare Bridge.",
+                        errno = errno,
+                        statusCode = 406
+                    )
                 } else {
                     val msg = obj?.get("message")?.jsonPrimitive?.content ?: "HTTP ${resp.code}"
                     throw FxaAuthException("Mozilla OAuth exchange failed ($msg)", errno = errno, statusCode = resp.code)
@@ -266,10 +272,14 @@ class FxaAuthManager(
         }
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(false)
             .dns(FastlyFallbackDns())
+            .addNetworkInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().removeHeader("User-Agent").build())
+            }
             .build()
     }
 }

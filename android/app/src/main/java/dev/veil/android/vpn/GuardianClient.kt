@@ -16,6 +16,7 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
 import java.net.Inet4Address
@@ -164,6 +165,9 @@ class GuardianClient(
 
     private fun probeServerTlsRtt(server: VpnServer, timeoutMs: Int): Int? = runCatching {
         val t0 = System.nanoTime()
+        val targetAddr = server.resolvedIp?.let { InetAddress.getByName(it) }
+            ?: InetAddress.getAllByName(server.hostname).firstOrNull { it is Inet4Address }
+            ?: InetAddress.getByName(server.hostname)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val sock = factory.createSocket() as SSLSocket
         sock.use { s ->
@@ -171,7 +175,7 @@ class GuardianClient(
             params.serverNames = listOf(SNIHostName(server.hostname))
             s.sslParameters = params
             s.soTimeout = timeoutMs
-            s.connect(InetSocketAddress(server.resolvedIp ?: server.hostname, server.port), timeoutMs)
+            s.connect(InetSocketAddress(targetAddr, server.port), timeoutMs)
             s.startHandshake()
             ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
         }
@@ -275,16 +279,21 @@ class GuardianClient(
         private fun statusMessage(code: Int): String = when (code) {
             401 -> "Mozilla login rejected (token invalid or expired)"
             403 -> "Account not entitled to Firefox VPN"
+            406 -> "Mozilla Guardian rejected the request (HTTP 406) — switch networks or configure a Cloudflare Bridge"
             429 -> "Monthly 50 GB free VPN quota exceeded"
             451 -> "Firefox VPN unavailable in this region — configure a Cloudflare Bridge"
             else -> "Guardian HTTP $code"
         }
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(false)
             .dns(FastlyFallbackDns())
+            .addNetworkInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().removeHeader("User-Agent").build())
+            }
             .build()
     }
 }
