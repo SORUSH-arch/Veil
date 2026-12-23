@@ -209,15 +209,21 @@ private fun VeilAppShell(
             when (selectedTab) {
                 0 -> VpnScreen(
                     state = state,
+                    onSelectEngine = controller::selectVpnEngine,
                     onToggleConnect = onToggleBuiltInVpn,
                     onSelectLocation = controller::selectVpnLocation,
                     onProbeSpeeds = controller::probeVpnLocations,
                     onSignedIn = controller::onMozillaSignedIn,
+                    onImportPairingCode = controller::importPairingCode,
                     onImportToken = controller::importMozillaToken,
                     onSignOut = controller::signOutMozilla,
                     onToggleBlockTrackers = { enabled ->
                         controller.updateConfig { it.copy(vpnBlockTrackers = enabled) }
                     },
+                    onToggleWarpHttp2 = { enabled ->
+                        controller.updateConfig { it.copy(vpnWarpForceHttp2 = enabled) }
+                    },
+                    onSaveWarpEndpoint = controller::saveWarpEndpoint,
                     onSaveBridgeUrl = controller::saveVpnBridgeUrl,
                     onTestBridge = controller::testVpnBridge,
                     onDismissError = controller::dismissError,

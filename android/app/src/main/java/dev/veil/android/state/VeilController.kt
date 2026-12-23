@@ -872,12 +872,16 @@ class VeilController(private val appContext: Context) {
         scope.launch {
             _uiState.update { it.copy(errorMessage = null, infoBanner = null) }
             try {
-                logStore.info("VPN", "Starting Veil Built-in VPN (location=${cfg.vpnLocation})...")
+                val engineLabel = if (cfg.vpnEngine == "warp_unlimited") "Unlimited WARP" else "Firefox VPN (${cfg.vpnLocation})"
+                logStore.info("VPN", "Starting Veil Built-in VPN ($engineLabel)...")
                 val port = vpnEngine.startVerifiedProxy(
                     locationCode = cfg.vpnLocation,
                     bridgeUrl = cfg.vpnBridgeUrl,
                     blockTrackers = cfg.vpnBlockTrackers,
-                    bypassDomains = cfg.vpnBypassDomains
+                    bypassDomains = cfg.vpnBypassDomains,
+                    engine = cfg.vpnEngine,
+                    warpForceHttp2 = cfg.vpnWarpForceHttp2,
+                    warpEndpoint = cfg.vpnWarpEndpoint
                 )
                 val st = vpnEngine.status.value
                 val intent = Intent(appContext, VeilDnsVpnService::class.java).apply {
@@ -889,13 +893,14 @@ class VeilController(private val appContext: Context) {
                 ContextCompat.startForegroundService(appContext, intent)
                 saveConfig(cfg.copy(enableLocalDnsVpn = false))
                 startVpnStatsLoop()
+                val transport = st.transportLabel.takeIf(String::isNotBlank)?.let { " [$it]" }.orEmpty()
                 logStore.info(
                     "VPN",
-                    "Veil Built-in VPN connected via ${st.locationName} (${st.exitIp}, ${st.rttMs ?: 0}ms)"
+                    "Veil Built-in VPN connected via ${st.locationName}$transport (${st.exitIp}, ${st.rttMs ?: 0}ms)"
                 )
                 _uiState.update {
                     it.copy(
-                        infoBanner = "Connected to ${st.locationName} (${st.exitIp}) — Zero-Leak TUN + Tracker Shield active."
+                        infoBanner = "Connected to ${st.locationName}$transport (${st.exitIp}) — Zero-Leak TUN + Tracker Shield active."
                     )
                 }
                 delay(700L)
@@ -928,6 +933,12 @@ class VeilController(private val appContext: Context) {
                 delay(1_500L)
             }
         }
+    }
+
+    fun selectVpnEngine(engine: String) {
+        val clean = if (engine == "firefox_vpn") "firefox_vpn" else "warp_unlimited"
+        updateConfig { it.copy(vpnEngine = clean) }
+        logStore.info("VPN", "Selected VPN engine: $clean")
     }
 
     fun selectVpnLocation(code: String) {
@@ -972,6 +983,35 @@ class VeilController(private val appContext: Context) {
             .onFailure { err ->
                 _uiState.update { it.copy(errorMessage = err.message ?: "Invalid Mozilla token") }
             }
+    }
+
+    fun importPairingCode(rawCode: String) {
+        runCatching { vpnEngine.importPairingBundle(rawCode) }
+            .onSuccess { (acct, bridgeUrl) ->
+                if (!bridgeUrl.isNullOrBlank()) {
+                    updateConfig { it.copy(vpnBridgeUrl = bridgeUrl, vpnEngine = "firefox_vpn") }
+                } else {
+                    updateConfig { it.copy(vpnEngine = "firefox_vpn") }
+                }
+                val who = acct?.displayLabel() ?: "Mozilla account"
+                val brNote = if (!bridgeUrl.isNullOrBlank()) " + Cloudflare Bridge" else ""
+                logStore.info("VPN", "Paired $who$brNote from PC")
+                _uiState.update {
+                    it.copy(
+                        errorMessage = null,
+                        infoBanner = "Paired $who$brNote from PC — tap Connect!"
+                    )
+                }
+            }
+            .onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "Invalid pairing code") }
+            }
+    }
+
+    fun saveWarpEndpoint(endpoint: String) {
+        updateConfig { it.copy(vpnWarpEndpoint = endpoint.trim()) }
+        val msg = if (endpoint.isBlank()) "WARP endpoint reset to automatic." else "Custom WARP endpoint saved."
+        _uiState.update { it.copy(errorMessage = null, infoBanner = msg) }
     }
 
     fun signOutMozilla() {

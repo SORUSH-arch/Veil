@@ -303,4 +303,151 @@ class VeilVpnProtocolTest {
         val decoded = BridgeWebSocketTunnel.decodeChunkedBody(chunked)
         assertEquals("hello world", String(decoded, Charsets.UTF_8))
     }
+
+    @Test
+    fun `pairing codec roundtrips and decodes Python desktop veil-pair v1 payload`() {
+        val session = "a1b2c3d4".repeat(8)
+        val jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature_payload_token_1234567890"
+        val bundle = PairingBundle(
+            v = 1,
+            email = "alice@example.org",
+            sessionToken = session,
+            accessToken = jwt,
+            accessExpiresMs = 1798150000000L,
+            bridgeUrl = "https://veil.example.workers.dev/SecretKey_12345678"
+        )
+        val encoded = PairingCodec.encode(bundle)
+        assertTrue(encoded.startsWith(PairingCodec.PAIRING_PREFIX))
+        val decoded = PairingCodec.decode("  ${encoded.take(18)}\n${encoded.drop(18)} ")
+        assertEquals(bundle, decoded)
+
+        // Exact compact JSON matching Python `core/vpn/pairing.py`
+        val pyJson = """{"v":1,"email":"alice@example.org","session_token":"$session","bridge_url":"https://veil.example.workers.dev/SecretKey_12345678"}"""
+        val pyCode = PairingCodec.PAIRING_PREFIX +
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(pyJson.toByteArray(Charsets.UTF_8))
+        val fromPy = PairingCodec.decode(pyCode)
+        assertEquals("alice@example.org", fromPy.email)
+        assertEquals(session, fromPy.sessionToken)
+        assertEquals("https://veil.example.workers.dev/SecretKey_12345678", fromPy.bridgeUrl)
+    }
+
+    @Test
+    fun `local socks5 proxy chains to upstream socks5 server and still blocks trackers`() = runBlocking {
+        val seenTargets = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
+        val upstreamSrv = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val upThread = Thread {
+            while (!upstreamSrv.isClosed) {
+                val client = try {
+                    upstreamSrv.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                Thread {
+                    client.use { sock ->
+                        val inp = DataInputStream(sock.getInputStream())
+                        val out = DataOutputStream(sock.getOutputStream())
+                        val g = ByteArray(3)
+                        inp.readFully(g)
+                        out.write(byteArrayOf(0x05, 0x00))
+                        out.flush()
+                        val hdr = ByteArray(4)
+                        inp.readFully(hdr)
+                        val host = when (hdr[3].toInt() and 0xFF) {
+                            0x03 -> {
+                                val dlen = inp.readUnsignedByte()
+                                val b = ByteArray(dlen)
+                                inp.readFully(b)
+                                String(b, Charsets.UTF_8)
+                            }
+                            0x01 -> {
+                                val b = ByteArray(4)
+                                inp.readFully(b)
+                                java.net.InetAddress.getByAddress(b).hostAddress ?: ""
+                            }
+                            else -> return@use
+                        }
+                        val port = inp.readUnsignedShort()
+                        seenTargets.add(host to port)
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                        out.flush()
+                        val buf = ByteArray(64)
+                        val n = inp.read(buf)
+                        if (n > 0) {
+                            out.write("WARP:".toByteArray() + buf.copyOf(n))
+                            out.flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val blocklist = BlocklistManager(tempFolder.newFolder("bl_up"))
+        val proxy = VeilSocksProxyServer(
+            server = VpnServer(hostname = "162.159.198.1", port = 443, countryCode = "WARP"),
+            passProvider = { "" },
+            isDomainBlocked = { host -> blocklist.isBlocked(host) },
+            listenHost = "127.0.0.1",
+            requestedPort = 0,
+            socks5UpstreamPort = upstreamSrv.localPort
+        )
+        val port = proxy.start()
+        try {
+            // 1. Allowed host tunnels through upstream SOCKS5
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3000
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
+                out.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".toByteArray())
+                out.flush()
+                val hdrBuf = ByteArray(128)
+                val hn = inp.read(hdrBuf)
+                assertTrue(String(hdrBuf, 0, hn).contains("200 Connection Established"))
+                out.write("ping".toByteArray())
+                out.flush()
+                val bodyBuf = ByteArray(64)
+                val bn = inp.read(bodyBuf)
+                assertEquals("WARP:ping", String(bodyBuf, 0, bn))
+            }
+
+            // 2. Tracker host is blocked before reaching upstream SOCKS5
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3000
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
+                out.write("CONNECT doubleclick.net:443 HTTP/1.1\r\nHost: doubleclick.net:443\r\n\r\n".toByteArray())
+                out.flush()
+                val hdrBuf = ByteArray(128)
+                val hn = inp.read(hdrBuf)
+                assertTrue(String(hdrBuf, 0, hn).contains("403 Forbidden"))
+            }
+
+            assertTrue(seenTargets.any { it.first == "example.com" && it.second == 443 })
+            assertTrue(seenTargets.none { it.first == "doubleclick.net" })
+            assertTrue(proxy.blockedTrackers.get() >= 1L)
+        } finally {
+            proxy.stop()
+            runCatching { upstreamSrv.close() }
+            upThread.interrupt()
+        }
+    }
+
+    @Test
+    fun `private dns tcp 853 guard refuses hostname mode when port 853 is blocked`() = runBlocking {
+        val ctx = object : android.content.ContextWrapper(null) {}
+        val priv = dev.veil.android.platform.PrivilegeController()
+        val snap = dev.veil.android.platform.StateSnapshotStore(tempFolder.newFile("snap.json"))
+        val enforcer = dev.veil.android.platform.AndroidEnforcer(
+            context = ctx,
+            privilegeController = priv,
+            snapshotStore = snap,
+            dotReachabilityProbe = { false }
+        )
+        val res = enforcer.setPrivateDns(
+            mode = "hostname",
+            hostname = "one.one.one.one",
+            tier = dev.veil.android.core.PrivilegeTier.SHIZUKU
+        )
+        assertTrue(res.isFailure)
+        assertTrue(res.exceptionOrNull()?.message?.contains("port 853") == true)
+    }
 }

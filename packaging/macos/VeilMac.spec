@@ -90,9 +90,10 @@ shared_datas = [
 ]
 _vpn_bin_dir = REPO_ROOT / "build" / "vpn_bin"
 _daemon_extra_datas = []
-if (_vpn_bin_dir / "tun2socks").is_file():
-    shared_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
-    _daemon_extra_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
+for _vpn_name in ("tun2socks", "usque"):
+    if (_vpn_bin_dir / _vpn_name).is_file():
+        shared_datas.append((str(_vpn_bin_dir / _vpn_name), "bin"))
+        _daemon_extra_datas.append((str(_vpn_bin_dir / _vpn_name), "bin"))
 shared_datas += collect_data_files("tzdata")
 
 tray_hiddenimports = (

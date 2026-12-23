@@ -44,6 +44,7 @@ class VeilSocksProxyServer(
     private val bypassDomains: Set<String> = emptySet(),
     private val listenHost: String = "127.0.0.1",
     private val requestedPort: Int = 0,
+    private val socks5UpstreamPort: Int = 0,
     private val customUpstreamConnector: ((String, Int) -> Pair<InputStream, OutputStream>)? = null
 ) {
     private val running = AtomicBoolean(false)
@@ -356,6 +357,9 @@ class VeilSocksProxyServer(
             s.connect(InetSocketAddress(targetHost, targetPort), 10_000)
             return UpstreamHandle(s.getInputStream(), s.getOutputStream(), socket = s)
         }
+        if (socks5UpstreamPort in 1..65535) {
+            return dialSocks5Upstream(socks5UpstreamPort, targetHost, targetPort)
+        }
 
         val effPort = if (targetPort in 5228..5230) 443 else targetPort
         var lastError: Throwable? = null
@@ -419,6 +423,76 @@ class VeilSocksProxyServer(
         tls.startHandshake()
         tls.soTimeout = 0
         return UpstreamHandle(tls.inputStream, tls.outputStream, socket = tls, closeable = br)
+    }
+
+    private fun dialSocks5Upstream(
+        upstreamPort: Int,
+        targetHost: String,
+        targetPort: Int
+    ): UpstreamHandle {
+        val sock = Socket()
+        try {
+            sock.connect(InetSocketAddress("127.0.0.1", upstreamPort), 10_000)
+            sock.soTimeout = 12_000
+            val inp = sock.getInputStream()
+            val out = sock.getOutputStream()
+
+            // RFC 1928 no-auth greeting
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            val greet = readExact(inp, 2)
+            if (greet[0].toInt() != 0x05 || greet[1].toInt() != 0x00) {
+                throw IOException("Upstream SOCKS5 auth failed")
+            }
+
+            // Build CONNECT request (ATYP: IPv4 / IPv6 / Domain)
+            val cleanHost = targetHost.trim().trim('[', ']')
+            val req = ByteArrayOutputStream()
+            req.write(byteArrayOf(0x05, 0x01, 0x00))
+            val literalAddr = if (isIpLiteral(cleanHost)) {
+                runCatching { InetAddress.getByName(cleanHost).address }.getOrNull()
+            } else null
+            when (literalAddr?.size) {
+                4 -> {
+                    req.write(0x01)
+                    req.write(literalAddr)
+                }
+                16 -> {
+                    req.write(0x04)
+                    req.write(literalAddr)
+                }
+                else -> {
+                    val hostBytes = cleanHost.toByteArray(Charsets.UTF_8)
+                    if (hostBytes.size > 255) throw IOException("Hostname too long for SOCKS5")
+                    req.write(0x03)
+                    req.write(hostBytes.size)
+                    req.write(hostBytes)
+                }
+            }
+            req.write((targetPort ushr 8) and 0xFF)
+            req.write(targetPort and 0xFF)
+            out.write(req.toByteArray())
+            out.flush()
+
+            val rep = readExact(inp, 4)
+            if (rep[0].toInt() != 0x05 || rep[1].toInt() != 0x00) {
+                throw IOException("Upstream SOCKS5 CONNECT rejected (rep=${rep[1].toInt() and 0xFF})")
+            }
+            when (rep[3].toInt() and 0xFF) {
+                0x01 -> readExact(inp, 6)
+                0x04 -> readExact(inp, 18)
+                0x03 -> {
+                    val dlen = readByte(inp)
+                    readExact(inp, dlen + 2)
+                }
+                else -> throw IOException("Unsupported upstream SOCKS5 ATYP")
+            }
+            sock.soTimeout = 0
+            return UpstreamHandle(inp, out, socket = sock)
+        } catch (t: Throwable) {
+            runCatching { sock.close() }
+            throw t
+        }
     }
 
     private fun dialFastlyTls(srv: VpnServer): SSLSocket {

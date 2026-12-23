@@ -104,6 +104,14 @@ class FxaAuthManager(
         writeStore(cur.copy(tokens = cur.tokens - key))
     }
 
+    fun putCachedToken(sessionToken: String, cached: CachedAccessToken) {
+        val cur = readStore()
+        val key = cacheKey(sessionToken)
+        val now = System.currentTimeMillis()
+        val cleaned = cur.tokens.filterValues { it.expiresAtMs > now } + (key to cached)
+        writeStore(cur.copy(tokens = cleaned))
+    }
+
     fun getAccessToken(
         account: MozillaAccount,
         forceRefresh: Boolean = false,

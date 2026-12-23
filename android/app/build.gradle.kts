@@ -1,5 +1,6 @@
 import java.net.URI
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 plugins {
     id("com.android.application")
@@ -42,6 +43,51 @@ if (!hevTunnelAar.isFile || fileSha256(hevTunnelAar) != hevTunnelSha256) {
         tmp.copyTo(hevTunnelAar, overwrite = true)
         tmp.delete()
     }
+}
+
+// Download MIT-licensed Diniboy1123/usque v5.0.0 (Cloudflare WARP MASQUE) arm64 binary with pinned SHA-256.
+val usqueZip: File = file("libs/usque_5.0.0_android_arm64.zip")
+val usqueUrl = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_android_arm64.zip"
+val usqueZipSha256 = "de7de253e0446fd74e74f6b434db12e37ccbf72384e29a763921b228b81e9e9a"
+val usqueJniLib: File = file("src/main/jniLibs/arm64-v8a/libusque.so")
+
+if (!usqueJniLib.isFile || usqueJniLib.length() < 100_000L) {
+    if (!usqueZip.isFile || fileSha256(usqueZip) != usqueZipSha256) {
+        usqueZip.parentFile?.mkdirs()
+        val tmpZip = File(usqueZip.parentFile, "usque_5.0.0_android_arm64.zip.tmp")
+        URI(usqueUrl).toURL().openStream().use { inp ->
+            tmpZip.outputStream().use { out -> inp.copyTo(out) }
+        }
+        val actual = fileSha256(tmpZip)
+        if (actual != usqueZipSha256) {
+            tmpZip.delete()
+            throw GradleException("SHA-256 mismatch for usque_5.0.0_android_arm64.zip: expected $usqueZipSha256, got $actual")
+        }
+        if (usqueZip.exists()) usqueZip.delete()
+        if (!tmpZip.renameTo(usqueZip)) {
+            tmpZip.copyTo(usqueZip, overwrite = true)
+            tmpZip.delete()
+        }
+    }
+    usqueJniLib.parentFile?.mkdirs()
+    val tmpSo = File(usqueJniLib.parentFile, "libusque.so.tmp")
+    ZipFile(usqueZip).use { zf ->
+        val entry = zf.entries().asSequence().firstOrNull { e ->
+            !e.isDirectory &&
+                e.name.substringAfterLast('/').lowercase().startsWith("usque") &&
+                !e.name.lowercase().endsWith(".md") &&
+                !e.name.lowercase().endsWith(".txt")
+        } ?: throw GradleException("usque executable not found inside ${usqueZip.name}")
+        zf.getInputStream(entry).use { inp ->
+            tmpSo.outputStream().use { out -> inp.copyTo(out) }
+        }
+    }
+    if (usqueJniLib.exists()) usqueJniLib.delete()
+    if (!tmpSo.renameTo(usqueJniLib)) {
+        tmpSo.copyTo(usqueJniLib, overwrite = true)
+        tmpSo.delete()
+    }
+    usqueJniLib.setExecutable(true, false)
 }
 
 android {
@@ -106,6 +152,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

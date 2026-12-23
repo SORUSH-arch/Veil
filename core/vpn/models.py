@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
+VpnEngineId = Literal["warp_unlimited", "firefox_vpn"]
 VpnTunnelMode = Literal["whole_system", "proxy_only"]
 VpnStateName = Literal["disconnected", "connecting", "connected", "reconnecting", "error"]
 
@@ -123,6 +124,9 @@ class VpnRuntimeStatus:
     authenticated: bool = False
     error: str = ""
     pinned_endpoints: tuple[str, ...] = field(default_factory=tuple)
+    engine: VpnEngineId = "warp_unlimited"
+    transport_label: str = ""
+    unlimited: bool = False
 
 
 @runtime_checkable

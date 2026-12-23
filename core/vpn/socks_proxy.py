@@ -267,6 +267,63 @@ class UpstreamAuthRefusedError(RuntimeError):
     """Raised when Fastly returns 401/407 x-fastly-proxy-auth-failed."""
 
 
+async def dial_socks5_tcp(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    *,
+    timeout_s: float = UPSTREAM_TIMEOUT_S,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open a TCP stream to target_host:target_port through a local no-auth SOCKS5 upstream."""
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(proxy_host, proxy_port),
+        timeout=timeout_s,
+    )
+    try:
+        writer.write(b"\x05\x01\x00")
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+        greet = await asyncio.wait_for(reader.readexactly(2), timeout=timeout_s)
+        if greet != b"\x05\x00":
+            raise ConnectionError(f"Upstream SOCKS5 auth handshake failed: {greet!r}")
+
+        host_clean = target_host.strip().strip("[]")
+        try:
+            ip_obj = ipaddress.ip_address(host_clean)
+            if isinstance(ip_obj, ipaddress.IPv4Address):
+                addr_bytes = b"\x01" + ip_obj.packed
+            else:
+                addr_bytes = b"\x04" + ip_obj.packed
+        except ValueError:
+            enc = host_clean.encode("utf-8")
+            if len(enc) > 255:
+                raise ValueError(f"Hostname too long for SOCKS5: {target_host!r}") from None
+            addr_bytes = b"\x03" + bytes([len(enc)]) + enc
+
+        req = b"\x05\x01\x00" + addr_bytes + struct.pack("!H", target_port)
+        writer.write(req)
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+
+        rep = await asyncio.wait_for(reader.readexactly(4), timeout=timeout_s)
+        if rep[0] != 0x05 or rep[1] != 0x00:
+            raise ConnectionError(f"Upstream SOCKS5 CONNECT refused (reply={rep[1]})")
+        atyp = rep[3]
+        if atyp == 0x01:
+            await asyncio.wait_for(reader.readexactly(6), timeout=timeout_s)
+        elif atyp == 0x04:
+            await asyncio.wait_for(reader.readexactly(18), timeout=timeout_s)
+        elif atyp == 0x03:
+            dlen = (await asyncio.wait_for(reader.readexactly(1), timeout=timeout_s))[0]
+            await asyncio.wait_for(reader.readexactly(dlen + 2), timeout=timeout_s)
+        else:
+            raise ConnectionError(f"Unsupported upstream SOCKS5 ATYP: {atyp}")
+        return reader, writer
+    except Exception:
+        with contextlib.suppress(Exception):
+            writer.close()
+        raise
+
+
 async def http_connect_over_tls(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -333,6 +390,7 @@ class VeilLocalProxyServer:
         enable_masque_udp: bool = True,
         block_webrtc_udp: bool = False,
         upstream_connector: UpstreamConnector | None = None,
+        socks5_upstream: tuple[str, int] | None = None,
         doh_override: Callable[[bytes], Awaitable[bytes | None]] | None = None,
     ) -> None:
         self.server = server
@@ -350,6 +408,7 @@ class VeilLocalProxyServer:
         self.enable_masque_udp = enable_masque_udp
         self.block_webrtc_udp = block_webrtc_udp
         self._upstream_connector = upstream_connector
+        self._socks5_upstream = socks5_upstream
         self._doh_override = doh_override
 
         self.counters = ProxyCounters()
@@ -446,6 +505,13 @@ class VeilLocalProxyServer:
             r, w = await asyncio.wait_for(
                 asyncio.open_connection(target_host, target_port),
                 timeout=UPSTREAM_TIMEOUT_S,
+            )
+            return r, w, None
+
+        if self._socks5_upstream is not None:
+            up_host, up_port = self._socks5_upstream
+            r, w = await dial_socks5_tcp(
+                up_host, up_port, target_host, target_port, timeout_s=UPSTREAM_TIMEOUT_S
             )
             return r, w, None
 
@@ -849,13 +915,18 @@ class VeilLocalProxyServer:
             with contextlib.suppress(Exception):
                 u_writer.close()
 
-    async def verify_tunnel_egress(self, *, timeout_s: float = 8.0) -> str | None:
-        """Pre-flight probe through local proxy confirming live egress before TUN switch."""
+    async def verify_tunnel_egress_info(self, *, timeout_s: float = 8.0) -> tuple[str | None, str]:
+        """Pre-flight probe returning (exit_ip, colo_or_empty) through the local proxy."""
         import httpx
 
         proxy_url = f"http://127.0.0.1:{self.port}"
         ssl_ctx = get_vpn_ssl_context()
-        for probe_url in ("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace"):
+        urls = (
+            ("https://1.1.1.1/cdn-cgi/trace", "https://api.ipify.org")
+            if self._socks5_upstream is not None
+            else ("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace")
+        )
+        for probe_url in urls:
             try:
                 async with httpx.AsyncClient(
                     proxy=proxy_url,
@@ -868,14 +939,25 @@ class VeilLocalProxyServer:
                 if resp.status_code == 200:
                     text = resp.text.strip()
                     if "ip=" in text:
+                        found_ip: str | None = None
+                        found_colo = ""
                         for line in text.splitlines():
                             if line.startswith("ip="):
-                                return line.split("=", 1)[1].strip()
+                                found_ip = line.split("=", 1)[1].strip()
+                            elif line.startswith("colo="):
+                                found_colo = line.split("=", 1)[1].strip()
+                        if found_ip:
+                            return found_ip, found_colo
                     if text:
-                        return text.splitlines()[0].strip()
+                        return text.splitlines()[0].strip(), ""
             except Exception:  # noqa: S112
                 continue
-        return None
+        return None, ""
+
+    async def verify_tunnel_egress(self, *, timeout_s: float = 8.0) -> str | None:
+        """Pre-flight probe through local proxy confirming live egress before TUN switch."""
+        ip, _colo = await self.verify_tunnel_egress_info(timeout_s=timeout_s)
+        return ip
 
 
 def _is_ip(host: str) -> bool:

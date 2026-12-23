@@ -5,7 +5,11 @@ import android.provider.Settings
 import dev.veil.android.core.PrivacyHygieneSnapshot
 import dev.veil.android.core.PrivilegeTier
 import dev.veil.android.core.TrackerBlocklist
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.TimeZone
 
 /**
@@ -16,7 +20,8 @@ import java.util.TimeZone
 class AndroidEnforcer(
     private val context: Context,
     private val privilegeController: PrivilegeController,
-    private val snapshotStore: StateSnapshotStore
+    private val snapshotStore: StateSnapshotStore,
+    private val dotReachabilityProbe: (String) -> Boolean = Companion::probeDotPort853
 ) {
     fun getActiveOsTimezone(): String = TimeZone.getDefault().id
 
@@ -156,6 +161,19 @@ class AndroidEnforcer(
                 IllegalStateException("Programmatic Private DNS requires Shizuku or Root; open Network Settings to set DoT manually.")
             )
         }
+        val cleanHost = hostname?.trim()
+        if (mode == "hostname" && !cleanHost.isNullOrEmpty()) {
+            val reachable = withContext(Dispatchers.IO) { dotReachabilityProbe(cleanHost) }
+            if (!reachable) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Private DNS (DoT port 853) to $cleanHost is blocked on this network. " +
+                            "Keeping Private DNS on Automatic so Wi-Fi/mobile data stay online. " +
+                            "Use Veil Built-in VPN or Local DNS Shield (DoH port 443) instead."
+                    )
+                )
+            }
+        }
         snapshotStore.update { snap ->
             snap.copy(
                 originalPrivateDnsMode = snap.originalPrivateDnsMode ?: readGlobalString("private_dns_mode") ?: "opportunistic",
@@ -163,11 +181,11 @@ class AndroidEnforcer(
             )
         }
         val cmd = runCatching {
-            PrivilegedCommandBuilder.buildSetPrivateDnsCommand(mode, hostname)
+            PrivilegedCommandBuilder.buildSetPrivateDnsCommand(mode, cleanHost)
         }.getOrElse { return Result.failure(it) }
         val res = privilegeController.execPrivileged(cmd, tier)
         return if (res.isSuccess) {
-            val label = if (mode == "hostname") "Private DNS (DoT) set to $hostname" else "Private DNS set to $mode"
+            val label = if (mode == "hostname") "Private DNS (DoT) set to $cleanHost" else "Private DNS set to $mode"
             Result.success(label)
         } else {
             Result.failure(IllegalStateException(res.stderr.ifBlank { "Failed to update Private DNS" }))
@@ -416,4 +434,13 @@ class AndroidEnforcer(
                 if (idx <= 0) null else line.substring(0, idx).trim() to line.substring(idx + 1).trim()
             }
             .toMap()
+
+    companion object {
+        fun probeDotPort853(hostname: String, timeoutMs: Int = 3_500): Boolean = runCatching {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(hostname.trim(), 853), timeoutMs)
+                true
+            }
+        }.getOrDefault(false)
+    }
 }

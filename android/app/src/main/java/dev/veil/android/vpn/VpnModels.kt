@@ -84,5 +84,8 @@ data class VpnRuntimeStatus(
     val quota: QuotaUsage? = null,
     val accountLabel: String = "Not signed in",
     val authenticated: Boolean = false,
-    val error: String = ""
+    val error: String = "",
+    val engine: String = "warp_unlimited",
+    val transportLabel: String = "",
+    val unlimited: Boolean = false
 )

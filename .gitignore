@@ -16,6 +16,8 @@ android/local.properties
 android/build/
 android/app/build/
 android/app/libs/*.aar
+android/app/libs/*.zip
+android/app/src/main/jniLibs/arm64-v8a/libusque.so
 android/.idea/
 *.jks
 *.keystore

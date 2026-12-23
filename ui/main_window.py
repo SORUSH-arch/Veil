@@ -299,6 +299,7 @@ class VeilMainWindow(QWidget):
         self.vpn_panel.signin_firefox_requested.connect(self._on_vpn_signin_firefox)
         self.vpn_panel.rescan_firefox_requested.connect(self._on_vpn_rescan_firefox)
         self.vpn_panel.import_token_requested.connect(self._on_vpn_import_token)
+        self.vpn_panel.share_phone_requested.connect(self._on_vpn_share_to_phone)
         self.vpn_panel.signout_requested.connect(self._on_vpn_signout)
         self.vpn_panel.test_bridge_requested.connect(self._on_vpn_test_bridge)
         self.vpn_panel.settings_changed.connect(self._save_user_config)
@@ -760,6 +761,7 @@ class VeilMainWindow(QWidget):
         self.vpn_apps_input.setText(", ".join(self.config.vpn_app_paths))
         self.electron_apps_input.setText(", ".join(self.config.electron_apps))
         self.vpn_panel.blockSignals(True)
+        self.vpn_panel.set_engine(self.config.vpn_engine, emit_signals=False)
         mode_idx = self.vpn_panel.mode_combo.findData(self.config.vpn_tunnel_mode)
         self.vpn_panel.mode_combo.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
         self.vpn_panel.port_spin.setValue(self.config.vpn_proxy_port)
@@ -768,7 +770,10 @@ class VeilMainWindow(QWidget):
         self._set_checked_quiet(
             self.vpn_panel.block_trackers_chk, self.config.vpn_block_trackers_in_tunnel
         )
+        self.vpn_panel.sync_zero_leak_checkbox()
         self._set_checked_quiet(self.vpn_panel.share_lan_chk, self.config.vpn_share_lan)
+        self._set_checked_quiet(self.vpn_panel.warp_http2_chk, self.config.vpn_warp_force_http2)
+        self.vpn_panel.warp_endpoint_input.setText(self.config.vpn_warp_endpoint)
         self.vpn_panel.bridge_input.setText(self.config.vpn_bridge_url)
         self.vpn_panel.bypass_input.setText(", ".join(self.config.vpn_bypass_domains))
         self.vpn_panel.blockSignals(False)
@@ -857,6 +862,9 @@ class VeilMainWindow(QWidget):
         self.config.electron_apps = [
             x.strip() for x in self.electron_apps_input.text().split(",") if x.strip()
         ]
+        self.config.vpn_engine = self.vpn_panel.selected_engine()
+        self.config.vpn_warp_force_http2 = self.vpn_panel.warp_http2_chk.isChecked()
+        self.config.vpn_warp_endpoint = self.vpn_panel.warp_endpoint_input.text().strip()
         self.config.vpn_tunnel_mode = self.vpn_panel.selected_mode()
         self.config.vpn_location = self.vpn_panel.selected_location_code()
         self.config.vpn_proxy_port = int(self.vpn_panel.port_spin.value())
@@ -1860,7 +1868,8 @@ class VeilMainWindow(QWidget):
 
     def _on_vpn_connect(self) -> None:
         self._save_user_config()
-        loc_code = self.vpn_panel.selected_location_code()
+        engine = self.vpn_panel.selected_engine()
+        loc_code = "WARP" if engine == "warp_unlimited" else self.vpn_panel.selected_location_code()
         mode = self.vpn_panel.selected_mode()
         self.shield_banner.set_vpn_button_state("connecting")
         self.vpn_panel.update_status(
@@ -1868,6 +1877,8 @@ class VeilMainWindow(QWidget):
                 state="connecting",
                 mode="proxy_only" if mode == "proxy_only" else "whole_system",
                 location_code=loc_code,
+                engine=engine,
+                unlimited=engine == "warp_unlimited",
                 account_label=self.vpn_manager.status().account_label,
                 authenticated=self.vpn_manager.status().authenticated,
             )
@@ -1876,6 +1887,7 @@ class VeilMainWindow(QWidget):
         def _op() -> VpnRuntimeStatus:
             return self.vpn_manager.connect(
                 location_code=loc_code,
+                engine=engine,
                 mode="proxy_only" if mode == "proxy_only" else "whole_system",
                 proxy_port=self.config.vpn_proxy_port,
                 share_lan=self.config.vpn_share_lan,
@@ -1888,6 +1900,8 @@ class VeilMainWindow(QWidget):
                 lan_exclusion=self.config.lan_exclusion,
                 lan_mdns_allow=self.config.lan_mdns_allow,
                 custom_lan_cidrs=list(self.config.custom_lan_cidrs),
+                warp_force_http2=self.config.vpn_warp_force_http2,
+                warp_endpoint=self.config.vpn_warp_endpoint,
             )
 
         def _done(res: Any, err: Exception | None) -> None:
@@ -1996,6 +2010,35 @@ class VeilMainWindow(QWidget):
         self.vpn_manager.sign_out()
         self._refresh_vpn_ui_status()
         self.activity_log.append_event("INFO", "Signed out of Mozilla VPN account.")
+
+    def _on_vpn_share_to_phone(self) -> None:
+        self._save_user_config()
+        self.vpn_panel.share_phone_btn.setEnabled(False)
+        self.vpn_panel.share_phone_btn.setText("Preparing...")
+        bridge = self.config.vpn_bridge_url
+
+        def _op() -> str:
+            return self.vpn_manager.export_pairing_bundle(bridge_url=bridge)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.vpn_panel.share_phone_btn.setEnabled(self.vpn_manager.status().authenticated)
+            self.vpn_panel.share_phone_btn.setText("Share to Phone")
+            if err is not None or not isinstance(res, str):
+                self.vpn_panel.set_pairing_feedback(False, f"Could not prepare pairing code: {err}")
+                return
+            clip = QApplication.clipboard()
+            if clip is not None:
+                clip.setText(res)
+            self.vpn_panel.set_pairing_feedback(
+                True,
+                "Copied 1-tap pairing code to clipboard! In Veil Android → VPN → Firefox VPN → "
+                "Import from PC. (Contains your Mozilla session — keep private.)",
+            )
+            self.activity_log.append_event(
+                "INFO", "Copied Desktop→Android Firefox VPN pairing code to clipboard."
+            )
+
+        self._run_bg_op(_op, _done)
 
     def _on_vpn_test_bridge(self, url: str) -> None:
         self.vpn_panel.test_bridge_btn.setEnabled(False)

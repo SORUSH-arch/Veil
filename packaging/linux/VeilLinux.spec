@@ -89,8 +89,9 @@ shared_datas = [
     (str(REPO_ROOT / "assets" / "check_mark_dark.png"), "assets"),
 ]
 _vpn_bin_dir = REPO_ROOT / "build" / "vpn_bin"
-if (_vpn_bin_dir / "tun2socks").is_file():
-    shared_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
+for _vpn_name in ("tun2socks", "usque"):
+    if (_vpn_bin_dir / _vpn_name).is_file():
+        shared_datas.append((str(_vpn_bin_dir / _vpn_name), "bin"))
 shared_datas += collect_data_files("tzdata")
 
 tray_hiddenimports = (

@@ -14,6 +14,7 @@ from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
 VALID_PRESETS: frozenset[str] = frozenset({"standard", "strict", "custom"})
+VALID_VPN_ENGINES: frozenset[str] = frozenset({"warp_unlimited", "firefox_vpn"})
 VALID_VPN_MODES: frozenset[str] = frozenset({"whole_system", "proxy_only"})
 KNOWN_PROVIDERS: tuple[str, ...] = ("geojs", "ipwho", "ipapi", "ipinfo")
 
@@ -39,6 +40,9 @@ class UserConfig:
     start_minimized: bool = True
     restore_on_quit: bool = False
     window_geometry_b64: str = ""
+    vpn_engine: str = "warp_unlimited"
+    vpn_warp_force_http2: bool = False
+    vpn_warp_endpoint: str = ""
     vpn_tunnel_mode: str = "whole_system"
     vpn_location: str = "fastest"
     vpn_proxy_port: int = 1080
@@ -103,6 +107,9 @@ class UserConfig:
             app.strip() for app in self.electron_apps if isinstance(app, str) and app.strip()
         ]
 
+        if self.vpn_engine not in VALID_VPN_ENGINES:
+            raise ValueError(f"Invalid vpn_engine: {self.vpn_engine!r}")
+        self.vpn_warp_endpoint = self.vpn_warp_endpoint.strip()[:128]
         if self.vpn_tunnel_mode not in VALID_VPN_MODES:
             raise ValueError(f"Invalid vpn_tunnel_mode: {self.vpn_tunnel_mode!r}")
         if not (1024 <= self.vpn_proxy_port <= 65535):

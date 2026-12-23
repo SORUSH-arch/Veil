@@ -30,6 +30,7 @@ class VeilVpnEngine(
         webViewFallback = WebViewFxaExchanger(context.applicationContext)::post
     )
     val guardian = GuardianClient(cacheFile = File(context.filesDir, "veil_vpn_servers.json"))
+    private val warpRunner = WarpMasqueRunner(context.applicationContext)
 
     private val _status = MutableStateFlow(VpnRuntimeStatus())
     val status: StateFlow<VpnRuntimeStatus> = _status.asStateFlow()
@@ -87,6 +88,38 @@ class VeilVpnEngine(
         }
         setSignedInAccount(acct)
         return acct
+    }
+
+    fun importPairingBundle(raw: String): Pair<MozillaAccount?, String?> {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith(PairingCodec.PAIRING_PREFIX)) {
+            val acct = importToken(trimmed)
+            return acct to null
+        }
+        val bundle = PairingCodec.decode(trimmed)
+        var importedAccount: MozillaAccount? = null
+        if (!bundle.sessionToken.isNullOrBlank() || !bundle.accessToken.isNullOrBlank()) {
+            val acct = MozillaAccount(
+                email = bundle.email,
+                sessionToken = bundle.sessionToken,
+                staticAccessToken = if (bundle.sessionToken.isNullOrBlank()) bundle.accessToken else null,
+                source = "paired",
+                verified = true
+            )
+            setSignedInAccount(acct)
+            if (!bundle.sessionToken.isNullOrBlank() && !bundle.accessToken.isNullOrBlank()) {
+                val expMs = bundle.accessExpiresMs
+                    ?: (System.currentTimeMillis() + FxaAuthManager.TOKEN_TTL_SEC * 1000L)
+                if (expMs > System.currentTimeMillis() + 60_000L) {
+                    authManager.putCachedToken(
+                        bundle.sessionToken,
+                        CachedAccessToken(bundle.accessToken, expMs)
+                    )
+                }
+            }
+            importedAccount = acct
+        }
+        return importedAccount to bundle.bridgeUrl
     }
 
     fun signOut() {
@@ -152,7 +185,10 @@ class VeilVpnEngine(
         locationCode: String,
         bridgeUrl: String,
         blockTrackers: Boolean,
-        bypassDomains: List<String>
+        bypassDomains: List<String>,
+        engine: String = "firefox_vpn",
+        warpForceHttp2: Boolean = false,
+        warpEndpoint: String = ""
     ): Int = withContext(Dispatchers.IO) {
         stopProxy()
         val normBridge = if (bridgeUrl.isNotBlank()) {
@@ -161,10 +197,22 @@ class VeilVpnEngine(
         } else null
         activeBridgeUrl = normBridge
 
+        if (engine == "warp_unlimited") {
+            return@withContext startWarpUnlimitedProxy(
+                normBridge = normBridge,
+                blockTrackers = blockTrackers,
+                bypassDomains = bypassDomains,
+                forceHttp2 = warpForceHttp2,
+                customEndpoint = warpEndpoint
+            )
+        }
+
         _status.update {
             it.copy(
                 state = VpnConnectionState.CONNECTING,
                 locationCode = locationCode,
+                engine = "firefox_vpn",
+                unlimited = false,
                 error = ""
             )
         }
@@ -196,13 +244,13 @@ class VeilVpnEngine(
 
             // 4. Pre-flight live tunnel egress check BEFORE stealing device routes!
             val t0 = System.nanoTime()
-            val exitIp = verifyProxyEgress(port)
-                ?: run {
-                    stopProxy()
-                    throw IllegalStateException(
-                        "Server ${chosenLoc.name} did not respond. Try another location or add a Cloudflare Bridge."
-                    )
-                }
+            val (exitIp, _) = verifyProxyEgressInfo(port, preferTrace = false)
+            if (exitIp.isNullOrBlank()) {
+                stopProxy()
+                throw IllegalStateException(
+                    "Server ${chosenLoc.name} did not respond. Try another location or add a Cloudflare Bridge."
+                )
+            }
             val rtt = chosenLoc.rttMs ?: ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
 
             _status.update {
@@ -218,7 +266,10 @@ class VeilVpnEngine(
                     quota = currentQuota,
                     accountLabel = account?.displayLabel() ?: "Not signed in",
                     authenticated = account?.isAuthenticated == true,
-                    error = ""
+                    error = "",
+                    engine = "firefox_vpn",
+                    transportLabel = if (!chosenServer.viaBridge.isNullOrBlank()) "Bridge" else "Fastly TLS",
+                    unlimited = false
                 )
             }
             port
@@ -228,7 +279,121 @@ class VeilVpnEngine(
                 it.copy(
                     state = VpnConnectionState.ERROR,
                     error = t.message ?: t.toString(),
-                    quota = currentQuota
+                    quota = currentQuota,
+                    engine = "firefox_vpn",
+                    unlimited = false
+                )
+            }
+            throw t
+        }
+    }
+
+    private fun startWarpUnlimitedProxy(
+        normBridge: String?,
+        blockTrackers: Boolean,
+        bypassDomains: List<String>,
+        forceHttp2: Boolean,
+        customEndpoint: String
+    ): Int {
+        _status.update {
+            it.copy(
+                state = VpnConnectionState.CONNECTING,
+                locationCode = "WARP",
+                locationName = "Unlimited WARP",
+                engine = "warp_unlimited",
+                unlimited = true,
+                quota = null,
+                error = ""
+            )
+        }
+
+        try {
+            val attempts = if (forceHttp2) listOf(true) else listOf(false, true)
+            var exitIp: String? = null
+            var colo = ""
+            var transportLabel = ""
+            var boundPort = 0
+            var rttMs = 0
+            var lastError: Throwable? = null
+
+            for (useHttp2 in attempts) {
+                try {
+                    val started = warpRunner.startSocks(
+                        forceHttp2 = useHttp2,
+                        customEndpoint = customEndpoint,
+                        bridgeUrl = normBridge
+                    )
+                    transportLabel = started.transportLabel
+                    val proxy = VeilSocksProxyServer(
+                        server = VpnServer(hostname = "162.159.198.1", port = 443, countryCode = "WARP"),
+                        passProvider = { "" },
+                        isDomainBlocked = { host -> blockTrackers && blocklistManager.isBlocked(host) },
+                        onQueryLogged = onDnsQueryLogged,
+                        bypassDomains = bypassDomains.map { it.trim().lowercase() }.filter(String::isNotEmpty).toSet(),
+                        listenHost = "127.0.0.1",
+                        requestedPort = 0,
+                        socks5UpstreamPort = started.port
+                    )
+                    boundPort = proxy.start()
+                    proxyServer = proxy
+
+                    val t0 = System.nanoTime()
+                    val (foundIp, foundColo) = verifyProxyEgressInfo(boundPort, preferTrace = true)
+                    if (!foundIp.isNullOrBlank()) {
+                        exitIp = foundIp
+                        colo = foundColo
+                        rttMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+                        break
+                    }
+                    proxy.stop()
+                    proxyServer = null
+                    warpRunner.stop()
+                } catch (t: Throwable) {
+                    lastError = t
+                    proxyServer?.stop()
+                    proxyServer = null
+                    warpRunner.stop()
+                }
+            }
+
+            if (exitIp.isNullOrBlank()) {
+                val detail = lastError?.message?.let { " ($it)" }.orEmpty()
+                throw IllegalStateException(
+                    "Unable to establish Cloudflare WARP MASQUE over HTTP/3 or HTTP/2$detail. " +
+                        "Try enabling 'Force TCP / HTTP/2' in Advanced Options or switch to Firefox VPN."
+                )
+            }
+
+            val locName = if (colo.isNotBlank()) "Unlimited WARP ($colo)" else "Unlimited WARP"
+            _status.update {
+                it.copy(
+                    state = VpnConnectionState.CONNECTED,
+                    locationCode = "WARP",
+                    locationName = locName,
+                    serverHost = "162.159.198.1",
+                    exitIp = exitIp,
+                    rttMs = rttMs,
+                    proxyPort = boundPort,
+                    viaBridge = false,
+                    quota = null,
+                    error = "",
+                    engine = "warp_unlimited",
+                    transportLabel = transportLabel,
+                    unlimited = true
+                )
+            }
+            return boundPort
+        } catch (t: Throwable) {
+            stopProxy()
+            _status.update {
+                it.copy(
+                    state = VpnConnectionState.ERROR,
+                    locationCode = "WARP",
+                    locationName = "Unlimited WARP",
+                    engine = "warp_unlimited",
+                    unlimited = true,
+                    quota = null,
+                    error = t.message ?: t.toString()
                 )
             }
             throw t
@@ -263,29 +428,37 @@ class VeilVpnEngine(
         return matched to srv
     }
 
-    private fun verifyProxyEgress(port: Int): String? {
+    private fun verifyProxyEgressInfo(port: Int, preferTrace: Boolean): Pair<String?, String> {
         val client = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
             .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
             .followRedirects(false)
             .build()
-        for (url in listOf("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace")) {
-            val ip = runCatching {
+        val urls = if (preferTrace) {
+            listOf("https://1.1.1.1/cdn-cgi/trace", "https://api.ipify.org")
+        } else {
+            listOf("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace")
+        }
+        for (url in urls) {
+            val res = runCatching {
                 client.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string()?.trim().orEmpty()
                     if (body.contains("ip=")) {
-                        body.lines().firstOrNull { it.startsWith("ip=") }?.substringAfter("ip=")?.trim()
+                        val ip = body.lines().firstOrNull { it.startsWith("ip=") }?.substringAfter("ip=")?.trim()
+                        val colo = body.lines().firstOrNull { it.startsWith("colo=") }?.substringAfter("colo=")?.trim().orEmpty()
+                        if (!ip.isNullOrBlank()) ip to colo else null
                     } else {
-                        body.lines().firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
+                        val ip = body.lines().firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
+                        if (ip != null) ip to "" else null
                     }
                 }
             }.getOrNull()
-            if (!ip.isNullOrBlank()) return ip
+            if (res != null) return res
         }
-        return null
+        return null to ""
     }
 
     fun refreshLiveCounters() {
@@ -295,7 +468,7 @@ class VeilVpnEngine(
                 bytesUp = p.bytesUp.get(),
                 bytesDown = p.bytesDown.get(),
                 blockedTrackers = p.blockedTrackers.get(),
-                quota = currentQuota
+                quota = if (it.unlimited) null else currentQuota
             )
         }
     }
@@ -303,6 +476,7 @@ class VeilVpnEngine(
     fun stopProxy() {
         proxyServer?.stop()
         proxyServer = null
+        warpRunner.stop()
         _status.update {
             it.copy(
                 state = VpnConnectionState.DISCONNECTED,

@@ -9,6 +9,7 @@ import java.net.InetAddress
 const val CONFIG_SCHEMA_VERSION = 1
 val KNOWN_PROVIDERS: List<String> = listOf("geojs", "ipwho", "ipapi", "ipinfo")
 val VALID_BLOCKLIST_PRESETS: Set<String> = setOf("builtin", "hagezi_light", "stevenblack", "oisd_small")
+val VALID_VPN_ENGINES: Set<String> = setOf("warp_unlimited", "firefox_vpn")
 
 @Serializable
 data class VeilConfig(
@@ -47,6 +48,9 @@ data class VeilConfig(
     val lanExclusion: Boolean = true,
     val customLanCidrs: List<String> = emptyList(),
     val providerOrder: List<String> = KNOWN_PROVIDERS,
+    val vpnEngine: String = "warp_unlimited",
+    val vpnWarpForceHttp2: Boolean = false,
+    val vpnWarpEndpoint: String = "",
     val vpnLocation: String = "fastest",
     val vpnBridgeUrl: String = "",
     val vpnBlockTrackers: Boolean = true,
@@ -112,6 +116,8 @@ data class VeilConfig(
             require(vpnAppUidOverride >= 0) { "VPN app UID override must be >= 0" }
         }
 
+        val cleanVpnEngine = vpnEngine.trim().lowercase().takeIf { it in VALID_VPN_ENGINES } ?: "warp_unlimited"
+        val cleanVpnWarpEndpoint = vpnWarpEndpoint.trim().take(128)
         val cleanVpnLoc = vpnLocation.trim().ifEmpty { "fastest" }
         val cleanVpnBridge = vpnBridgeUrl.trim()
         if (cleanVpnBridge.isNotEmpty()) {
@@ -134,6 +140,8 @@ data class VeilConfig(
             customAllowedDomains = cleanAllowed,
             localDnsBypassApps = cleanBypass,
             preferredPrivateDnsHost = cleanPrivateDns,
+            vpnEngine = cleanVpnEngine,
+            vpnWarpEndpoint = cleanVpnWarpEndpoint,
             vpnLocation = cleanVpnLoc,
             vpnBridgeUrl = cleanVpnBridge,
             vpnBypassDomains = cleanVpnBypassDomains

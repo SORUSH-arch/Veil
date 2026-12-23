@@ -98,11 +98,15 @@ class TrackerBlocklistAndConfigTest {
             localDnsDohUrl = "https://dns.quad9.net/dns-query",
             customBlockedDomains = listOf("ads.test.com"),
             customAllowedDomains = listOf("ok.test.com"),
-            vpnAppUidOverride = 10200
+            vpnAppUidOverride = 10200,
+            vpnEngine = "firefox_vpn",
+            vpnWarpForceHttp2 = true,
+            vpnWarpEndpoint = "162.159.198.2:443"
         )
         store.save(custom)
         val reloaded = store.load()
         assertEquals(custom, reloaded)
+        assertEquals("warp_unlimited", VeilConfig(vpnEngine = "bogus").validated().vpnEngine)
 
         val exported = store.exportJson(reloaded)
         val imported = store.importJson(exported)

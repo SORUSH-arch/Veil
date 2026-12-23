@@ -105,6 +105,55 @@ def test_vpn_control_panel_signals_locations_and_status(qtbot: QtBot) -> None:
     assert disconnect_hits == 1
 
 
+def test_vpn_control_panel_dual_engine_simplified_ux(qtbot: QtBot) -> None:
+    panel = VpnControlPanel()
+    qtbot.addWidget(panel)
+    panel.show()
+
+    # Default engine is Free Unlimited WARP: Firefox section hidden, Advanced collapsed
+    assert panel.selected_engine() == "warp_unlimited"
+    assert not panel.firefox_section.isVisible()
+    assert panel.unlimited_badge_lbl.isVisible()
+    assert not panel.quota_widget.isVisible()
+    assert not panel.advanced_box.isVisible()
+
+    # Switch to Firefox VPN: Firefox section & quota bar appear
+    engines_seen: list[str] = []
+    share_hits = 0
+
+    def _on_share() -> None:
+        nonlocal share_hits
+        share_hits += 1
+
+    panel.engine_changed.connect(engines_seen.append)
+    panel.share_phone_requested.connect(_on_share)
+    panel.engine_firefox_btn.click()
+    assert panel.selected_engine() == "firefox_vpn"
+    assert engines_seen == ["firefox_vpn"]
+    assert panel.firefox_section.isVisible()
+    assert not panel.unlimited_badge_lbl.isVisible()
+    assert panel.quota_widget.isVisible()
+
+    # Share to Phone signal works when authenticated
+    panel.share_phone_btn.setEnabled(True)
+    panel.share_phone_btn.click()
+    assert share_hits == 1
+
+    # Merged Zero-Leak Protection toggle syncs Kill Switch + Tracker Blocker
+    panel.zero_leak_chk.setChecked(False)
+    assert not panel.auto_ks_chk.isChecked()
+    assert not panel.block_trackers_chk.isChecked()
+    panel.zero_leak_chk.setChecked(True)
+    assert panel.auto_ks_chk.isChecked()
+    assert panel.block_trackers_chk.isChecked()
+
+    # Advanced Options drawer toggles cleanly
+    panel.advanced_toggle_btn.click()
+    assert panel.advanced_box.isVisible()
+    panel.advanced_toggle_btn.click()
+    assert not panel.advanced_box.isVisible()
+
+
 def test_main_window_has_builtin_vpn_tab_and_preserves_overview_fit(
     qtbot: QtBot,
     tmp_path: Path,

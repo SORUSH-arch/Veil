@@ -21,13 +21,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -36,11 +39,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,13 +73,17 @@ import dev.veil.android.vpn.VpnConnectionState
 @Composable
 fun VpnScreen(
     state: VeilUiState,
+    onSelectEngine: (String) -> Unit,
     onToggleConnect: (Boolean) -> Unit,
     onSelectLocation: (String) -> Unit,
     onProbeSpeeds: () -> Unit,
     onSignedIn: (MozillaAccount) -> Unit,
+    onImportPairingCode: (String) -> Unit,
     onImportToken: (String) -> Unit,
     onSignOut: () -> Unit,
     onToggleBlockTrackers: (Boolean) -> Unit,
+    onToggleWarpHttp2: (Boolean) -> Unit,
+    onSaveWarpEndpoint: (String) -> Unit,
     onSaveBridgeUrl: (String) -> Unit,
     onTestBridge: (String) -> Unit,
     onDismissError: () -> Unit,
@@ -82,19 +91,25 @@ fun VpnScreen(
 ) {
     val context = LocalContext.current
     val vpn = state.vpnStatus
+    val isWarp = state.config.vpnEngine != "firefox_vpn"
+
     var showSignInDialog by remember { mutableStateOf(false) }
+    var showPairingDialog by remember { mutableStateOf(false) }
+    var pairingDraft by remember { mutableStateOf("") }
     var showTokenDialog by remember { mutableStateOf(false) }
     var tokenDraft by remember { mutableStateOf("") }
-    var bridgeExpanded by remember { mutableStateOf(state.config.vpnBridgeUrl.isNotBlank()) }
+    var advancedExpanded by remember { mutableStateOf(false) }
     var bridgeDraft by remember(state.config.vpnBridgeUrl) { mutableStateOf(state.config.vpnBridgeUrl) }
+    var warpEndpointDraft by remember(state.config.vpnWarpEndpoint) { mutableStateOf(state.config.vpnWarpEndpoint) }
 
     LaunchedEffect(vpn.error) {
         if (
             vpn.error.contains("406") ||
             vpn.error.contains("451") ||
-            vpn.error.contains("Bridge", ignoreCase = true)
+            vpn.error.contains("Bridge", ignoreCase = true) ||
+            vpn.error.contains("HTTP/2", ignoreCase = true)
         ) {
-            bridgeExpanded = true
+            advancedExpanded = true
         }
     }
 
@@ -105,6 +120,41 @@ fun VpnScreen(
                 onSignedIn(acct)
             },
             onDismiss = { showSignInDialog = false }
+        )
+    }
+
+    if (showPairingDialog) {
+        AlertDialog(
+            onDismissRequest = { showPairingDialog = false },
+            title = { Text("Import from PC (1-Tap)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "On Veil Desktop → Built-in VPN → Firefox VPN → tap 'Share to Phone', " +
+                            "then paste the veil-pair:v1:... code here.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = pairingDraft,
+                        onValueChange = { pairingDraft = it },
+                        label = { Text("veil-pair:v1:...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val code = pairingDraft.trim()
+                    showPairingDialog = false
+                    pairingDraft = ""
+                    if (code.isNotEmpty()) onImportPairingCode(code)
+                }) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPairingDialog = false }) { Text("Cancel") }
+            }
         )
     }
 
@@ -142,7 +192,30 @@ fun VpnScreen(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Hero Power Card
+        // --- 1. Clean 2-Engine Pill Selector ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            EngineModePill(
+                title = "Unlimited",
+                subtitle = "1-Click • No Login",
+                selected = isWarp,
+                icon = Icons.Filled.Bolt,
+                onClick = { onSelectEngine("warp_unlimited") },
+                modifier = Modifier.weight(1f)
+            )
+            EngineModePill(
+                title = "Firefox VPN",
+                subtitle = "Pick Country • 50 GB",
+                selected = !isWarp,
+                icon = Icons.Filled.Public,
+                onClick = { onSelectEngine("firefox_vpn") },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // --- 2. Hero Power Card ---
         val isConnected = vpn.state == VpnConnectionState.CONNECTED
         val isConnecting = vpn.state == VpnConnectionState.CONNECTING
         val accentColor = when (vpn.state) {
@@ -166,9 +239,11 @@ fun VpnScreen(
                 Text(
                     text = when (vpn.state) {
                         VpnConnectionState.CONNECTED -> "Connected — ${vpn.locationName}"
-                        VpnConnectionState.CONNECTING -> "Connecting Veil VPN..."
+                        VpnConnectionState.CONNECTING ->
+                            if (isWarp) "Connecting Free Unlimited VPN..." else "Connecting Firefox VPN..."
                         VpnConnectionState.ERROR -> "Connection Failed"
-                        VpnConnectionState.DISCONNECTED -> "Veil Built-in VPN"
+                        VpnConnectionState.DISCONNECTED ->
+                            if (isWarp) "Free Unlimited VPN" else "Firefox VPN (Choose Country)"
                     },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
@@ -177,12 +252,16 @@ fun VpnScreen(
                     text = when (vpn.state) {
                         VpnConnectionState.CONNECTED -> {
                             val rtt = vpn.rttMs?.let { " • ${it}ms" }.orEmpty()
-                            val br = if (vpn.viaBridge) " • Bridge" else ""
-                            "Exit IP: ${vpn.exitIp}$rtt$br • Zero-Leak TUN + Blocklist"
+                            val tr = vpn.transportLabel.takeIf(String::isNotBlank)?.let { " • $it" }.orEmpty()
+                            "Exit IP: ${vpn.exitIp}$rtt$tr • Zero-Leak TUN"
                         }
                         VpnConnectionState.ERROR -> vpn.error.ifBlank { "Unable to reach VPN server" }
-                        VpnConnectionState.CONNECTING -> "Verifying live encrypted tunnel before switching routes..."
-                        VpnConnectionState.DISCONNECTED -> "Free Firefox VPN + Tracker Blocker + Encrypted DoH in one VPN slot."
+                        VpnConnectionState.CONNECTING ->
+                            if (isWarp) "Starting Cloudflare WARP MASQUE (auto HTTP/3 → HTTP/2)..."
+                            else "Verifying live encrypted tunnel before switching routes..."
+                        VpnConnectionState.DISCONNECTED ->
+                            if (isWarp) "Tap Connect for instant unlimited bandwidth with zero sign-in."
+                            else "Pick an exit country with 50 GB/mo free Mozilla bandwidth."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -207,13 +286,16 @@ fun VpnScreen(
                         Icon(Icons.Filled.PowerSettingsNew, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            if (isConnected) "Disconnect Veil VPN" else "Connect Veil VPN",
+                            when {
+                                isConnected -> "Disconnect VPN"
+                                isWarp -> "Connect Unlimited VPN"
+                                else -> "Connect Firefox VPN"
+                            },
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                // Live transfer & tracker metrics
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -229,22 +311,30 @@ fun VpnScreen(
                     )
                 }
 
-                // Monthly 50 GB Quota bar
-                val quota = vpn.quota
-                if (quota != null && quota.limitBytes > 0L) {
-                    val usedGb = quota.usedBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
-                    val limGb = quota.limitBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "Monthly Free Quota: %.2f / %.1f GB".format(usedGb, limGb),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { quota.usedFraction },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                if (isWarp) {
+                    Text(
+                        text = "∞ Unlimited Free Bandwidth • Zero Account Needed",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeilColors.Protected,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                } else {
+                    val quota = vpn.quota
+                    if (quota != null && quota.limitBytes > 0L) {
+                        val usedGb = quota.usedBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+                        val limGb = quota.limitBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "Monthly Free Quota: %.2f / %.1f GB".format(usedGb, limGb),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                progress = { quota.usedFraction },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                 }
             }
@@ -257,86 +347,89 @@ fun VpnScreen(
             InfoBannerCard(message = msg, onDismiss = onDismissInfo)
         }
 
-        // Location Picker Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Exit Location", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.weight(1f))
-                    TextButton(onClick = onProbeSpeeds) {
-                        Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Test Speeds")
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilterChip(
-                        selected = state.config.vpnLocation.equals("fastest", true),
-                        onClick = { onSelectLocation("fastest") },
-                        label = { Text("⚡ Fastest") }
-                    )
-                    state.vpnLocations.forEach { loc ->
-                        val rttTxt = when {
-                            loc.reachable == true && loc.rttMs != null -> " (${loc.rttMs}ms)"
-                            loc.reachable == false -> " (Blocked)"
-                            else -> ""
+        // --- 3. Contextual Firefox VPN Cards (Hidden in Unlimited 1-Click Mode!) ---
+        if (!isWarp) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Exit Country", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.weight(1f))
+                        TextButton(onClick = onProbeSpeeds) {
+                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Test Speeds")
                         }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         FilterChip(
-                            selected = state.config.vpnLocation.equals(loc.code, true),
-                            onClick = { onSelectLocation(loc.code) },
-                            label = { Text("${loc.code} ${loc.name}$rttTxt") }
+                            selected = state.config.vpnLocation.equals("fastest", true),
+                            onClick = { onSelectLocation("fastest") },
+                            label = { Text("⚡ Fastest") }
                         )
+                        state.vpnLocations.forEach { loc ->
+                            val rttTxt = when {
+                                loc.reachable == true && loc.rttMs != null -> " (${loc.rttMs}ms)"
+                                loc.reachable == false -> " (Blocked)"
+                                else -> ""
+                            }
+                            FilterChip(
+                                selected = state.config.vpnLocation.equals(loc.code, true),
+                                onClick = { onSelectLocation(loc.code) },
+                                label = { Text("${loc.code} ${loc.name}$rttTxt") }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Mozilla Account (Free 50 GB/mo)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    }
+                    Text(
+                        text = vpn.accountLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { showSignInDialog = true }) {
+                            Text(if (vpn.authenticated) "Switch" else "Sign in")
+                        }
+                        OutlinedButton(onClick = { showPairingDialog = true }) {
+                            Icon(Icons.Filled.Devices, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Import from PC")
+                        }
+                        if (vpn.authenticated) {
+                            TextButton(onClick = onSignOut) { Text("Sign Out") }
+                        }
                     }
                 }
             }
         }
 
-        // Mozilla Account Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Mozilla Account (Free 50 GB/mo)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                }
-                Text(
-                    text = vpn.accountLabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { showSignInDialog = true }) {
-                        Text(if (vpn.authenticated) "Switch Account" else "Sign in with Mozilla")
-                    }
-                    OutlinedButton(onClick = { showTokenDialog = true }) {
-                        Text("Paste Token")
-                    }
-                    if (vpn.authenticated) {
-                        TextButton(onClick = onSignOut) { Text("Sign Out") }
-                    }
-                }
-            }
-        }
-
-        // Unified Privacy Protection inside VPN
+        // --- 4. Compact Zero-Leak Protection Card ---
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -355,7 +448,7 @@ fun VpnScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Block Trackers & Ads Inside VPN", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Filters every domain via Veil's ${state.blocklistRuleCount}-rule blocklist before leaving the phone.",
+                            "Filters domains via Veil's ${state.blocklistRuleCount}-rule blocklist + in-tunnel DoH.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -371,40 +464,82 @@ fun VpnScreen(
                 ) {
                     Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Enable Android Always-On VPN Kill Switch")
+                    Text("Android Always-On VPN Kill Switch")
                 }
             }
         }
 
-        // Optional Cloudflare Worker Bridge (Censorship Resilience)
+        // --- 5. Single Collapsible Advanced Options Card (Collapsed by Default) ---
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { bridgeExpanded = !bridgeExpanded },
+                        .clickable { advancedExpanded = !advancedExpanded },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        "Cloudflare Bridge (Blocked Networks)",
+                        "Advanced Options",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
                     Icon(
-                        if (bridgeExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        if (advancedExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
                         contentDescription = null
                     )
                 }
-                if (bridgeExpanded) {
+
+                if (advancedExpanded) {
+                    // WARP transport & custom endpoint
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Force TCP / HTTP/2 (WARP)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Use TCP port 443 immediately if UDP/QUIC is blocked on mobile data.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.config.vpnWarpForceHttp2,
+                            onCheckedChange = onToggleWarpHttp2
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = warpEndpointDraft,
+                            onValueChange = { warpEndpointDraft = it },
+                            label = { Text("Custom WARP Endpoint (optional IP[:port])") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = { onSaveWarpEndpoint(warpEndpointDraft.trim()) }) {
+                            Text("Save")
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    // Cloudflare Worker Bridge (Firefox VPN on blocked networks)
                     Text(
-                        text = "Blocked or HTTP 406/451 on mobile data? 1) Tap Copy Worker  2) Deploy free at dash.cloudflare.com → Workers  3) Paste https://<worker>.workers.dev/<key> and tap Save.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "Cloudflare Bridge (Firefox VPN on blocked networks / HTTP 406)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
                     )
                     OutlinedTextField(
                         value = bridgeDraft,
@@ -432,8 +567,64 @@ fun VpnScreen(
                             Text("Copy Worker")
                         }
                     }
+
+                    HorizontalDivider()
+
+                    OutlinedButton(
+                        onClick = { showTokenDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Paste Raw Mozilla Token (Manual)")
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EngineModePill(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

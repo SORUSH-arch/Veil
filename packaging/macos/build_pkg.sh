@@ -41,8 +41,8 @@ STAGED_DAEMON="$STAGED_DAEMON_DIR/veil-daemon"
 sign_inside_out() {
     identity="$1"
     extra_flags="$2"
-    # 1. Sign all nested Mach-O libraries/extensions and bundled tun2socks inside Veil.app and veil-daemon first.
-    find "$STAGED_APP" "$STAGED_DAEMON_DIR" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'tun2socks' \) | while IFS= read -r bin; do
+    # 1. Sign all nested Mach-O libraries/extensions and bundled VPN helpers inside Veil.app and veil-daemon first.
+    find "$STAGED_APP" "$STAGED_DAEMON_DIR" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'tun2socks' -o -name 'usque' \) | while IFS= read -r bin; do
         # shellcheck disable=SC2086
         codesign --force $extra_flags --sign "$identity" "$bin"
     done
