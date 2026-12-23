@@ -34,6 +34,7 @@ class ShieldBanner(QFrame):
 
     resume_clicked = Signal()
     extend_pause_clicked = Signal()
+    vpn_toggle_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -56,6 +57,11 @@ class ShieldBanner(QFrame):
         text_col.addWidget(self.subtitle_lbl)
         row.addLayout(text_col, 1)
 
+        self.vpn_btn = QPushButton("Connect VPN", self)
+        self.vpn_btn.setAccessibleName("Quick connect or disconnect built-in Veil VPN")
+        self.vpn_btn.clicked.connect(self.vpn_toggle_clicked.emit)
+        row.addWidget(self.vpn_btn)
+
         self.extend_btn = QPushButton("+5 min", self)
         self.extend_btn.setVisible(False)
         self.extend_btn.clicked.connect(self.extend_pause_clicked.emit)
@@ -68,6 +74,18 @@ class ShieldBanner(QFrame):
 
         self.set_state("unprotected", "Unprotected", "Enable protection modules below.")
 
+    def set_vpn_button_state(self, vpn_state: str, location_label: str = "") -> None:
+        if vpn_state == "connected":
+            suffix = f" ({location_label})" if location_label else ""
+            self.vpn_btn.setText(f"Disconnect VPN{suffix}")
+            self.vpn_btn.setEnabled(True)
+        elif vpn_state == "connecting":
+            self.vpn_btn.setText("Connecting...")
+            self.vpn_btn.setEnabled(False)
+        else:
+            self.vpn_btn.setText("Connect VPN")
+            self.vpn_btn.setEnabled(True)
+
     def set_state(self, state: str, title: str, subtitle: str, *, paused: bool = False) -> None:
         color = STATE_COLORS.get(state, STATE_COLORS["unprotected"])
         self.setStyleSheet(f"ShieldBanner {{ border: 2px solid {color}; border-radius: 8px; }}")
@@ -76,6 +94,7 @@ class ShieldBanner(QFrame):
         self.subtitle_lbl.setText(subtitle)
         self.resume_btn.setVisible(paused)
         self.extend_btn.setVisible(paused)
+        self.vpn_btn.setVisible(not paused)
 
 
 class ParityRow(QFrame):

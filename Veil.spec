@@ -61,7 +61,11 @@ SERVICE_EXCLUDES = COMMON_EXCLUDES + QT_EXCLUDES + [
     "httpx",
     "httpcore",
     "h11",
+    "h2",
+    "hpack",
+    "hyperframe",
     "socksio",
+    "core.vpn",
 ]
 
 PRUNE_TOKENS = (
@@ -125,7 +129,10 @@ shared_datas = [
 shared_datas += collect_data_files("tzdata")
 
 tray_hiddenimports = (
-    ["socksio"] + collect_submodules("backends.windows") + collect_submodules("websockets")
+    ["socksio", "h2", "hpack", "hyperframe"]
+    + collect_submodules("backends.windows")
+    + collect_submodules("websockets")
+    + collect_submodules("core.vpn")
 )
 
 a_tray = Analysis(

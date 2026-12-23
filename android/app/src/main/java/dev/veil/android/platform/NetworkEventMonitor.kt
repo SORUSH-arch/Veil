@@ -26,6 +26,7 @@ data class NetworkSnapshot(
 class NetworkEventMonitor(
     private val context: Context,
     private val isVeilOwnVpnRunning: () -> Boolean,
+    private val isVeilFullVpnRunning: () -> Boolean = { false },
     private val onNetworkChanged: (String, NetworkSnapshot) -> Unit
 ) {
     private val cm: ConnectivityManager =
@@ -95,13 +96,18 @@ class NetworkEventMonitor(
             vpnIface = activeLinks?.interfaceName ?: vpnIface
         }
 
-        val ownVpn = isVeilOwnVpnRunning()
+        val ownFullVpn = isVeilFullVpnRunning()
+        val ownVpn = isVeilOwnVpnRunning() || ownFullVpn
         val thirdPartyVpn = anyVpnTransport && !ownVpn
 
         val transportLabel = when {
             activeCaps == null -> "Offline"
             activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ->
-                if (ownVpn) "Veil DNS Shield" else "VPN (${vpnIface ?: "tun"})"
+                when {
+                    ownFullVpn -> "Veil Built-in VPN"
+                    ownVpn -> "Veil DNS Shield"
+                    else -> "VPN (${vpnIface ?: "tun"})"
+                }
             activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
             activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
             activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"

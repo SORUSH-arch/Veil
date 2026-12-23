@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +42,7 @@ import dev.veil.android.ui.screens.AdvancedScreen
 import dev.veil.android.ui.screens.DiagnosticsScreen
 import dev.veil.android.ui.screens.ShieldScreen
 import dev.veil.android.ui.screens.ShieldedBrowserScreen
+import dev.veil.android.ui.screens.VpnScreen
 import dev.veil.android.ui.theme.VeilTheme
 import rikka.shizuku.Shizuku
 
@@ -49,13 +51,22 @@ class MainActivity : ComponentActivity() {
     private val controller: VeilController
         get() = (application as VeilApplication).controller
 
+    private var pendingVpnIsFull: Boolean = false
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            controller.startLocalDnsVpn()
+            if (pendingVpnIsFull) {
+                controller.startBuiltInVpn()
+            } else {
+                controller.startLocalDnsVpn()
+            }
         } else {
-            controller.logStore.warn("DNS-VPN", "User declined Android VPN permission for Local DNS Shield")
+            controller.logStore.warn(
+                if (pendingVpnIsFull) "VPN" else "DNS-VPN",
+                "User declined Android VPN permission"
+            )
         }
     }
 
@@ -96,10 +107,24 @@ class MainActivity : ComponentActivity() {
             VeilTheme {
                 VeilAppShell(
                     controller = controller,
+                    onToggleBuiltInVpn = { connect ->
+                        if (connect) {
+                            val prepareIntent = controller.prepareLocalDnsVpn()
+                            if (prepareIntent != null) {
+                                pendingVpnIsFull = true
+                                vpnPermissionLauncher.launch(prepareIntent)
+                            } else {
+                                controller.startBuiltInVpn()
+                            }
+                        } else {
+                            controller.stopBuiltInVpn()
+                        }
+                    },
                     onToggleLocalDnsVpn = { enable ->
                         if (enable) {
                             val prepareIntent = controller.prepareLocalDnsVpn()
                             if (prepareIntent != null) {
+                                pendingVpnIsFull = false
                                 vpnPermissionLauncher.launch(prepareIntent)
                             } else {
                                 controller.startLocalDnsVpn()
@@ -133,6 +158,7 @@ private data class NavTab(val label: String, val icon: ImageVector)
 @Composable
 private fun VeilAppShell(
     controller: VeilController,
+    onToggleBuiltInVpn: (Boolean) -> Unit,
     onToggleLocalDnsVpn: (Boolean) -> Unit,
     onRequestShizuku: () -> Unit
 ) {
@@ -140,8 +166,9 @@ private fun VeilAppShell(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
     val tabs = listOf(
+        NavTab("VPN", Icons.Filled.VpnKey),
         NavTab("Shield", Icons.Filled.Shield),
-        NavTab("Diagnostics", Icons.Filled.HealthAndSafety),
+        NavTab("Checks", Icons.Filled.HealthAndSafety),
         NavTab("Browser", Icons.Filled.Language),
         NavTab("Advanced", Icons.Filled.Tune)
     )
@@ -180,7 +207,23 @@ private fun VeilAppShell(
                 .padding(innerPadding)
         ) {
             when (selectedTab) {
-                0 -> ShieldScreen(
+                0 -> VpnScreen(
+                    state = state,
+                    onToggleConnect = onToggleBuiltInVpn,
+                    onSelectLocation = controller::selectVpnLocation,
+                    onProbeSpeeds = controller::probeVpnLocations,
+                    onSignedIn = controller::onMozillaSignedIn,
+                    onImportToken = controller::importMozillaToken,
+                    onSignOut = controller::signOutMozilla,
+                    onToggleBlockTrackers = { enabled ->
+                        controller.updateConfig { it.copy(vpnBlockTrackers = enabled) }
+                    },
+                    onSaveBridgeUrl = controller::saveVpnBridgeUrl,
+                    onTestBridge = controller::testVpnBridge,
+                    onDismissError = controller::dismissError,
+                    onDismissInfo = controller::dismissInfo
+                )
+                1 -> ShieldScreen(
                     state = state,
                     onApplyPreset = controller::applyPreset,
                     onRefreshExit = { controller.refreshExit(force = true) },
@@ -215,17 +258,17 @@ private fun VeilAppShell(
                     onDismissError = controller::dismissError,
                     onDismissInfo = controller::dismissInfo
                 )
-                1 -> DiagnosticsScreen(
+                2 -> DiagnosticsScreen(
                     state = state,
                     onRunSelfTest = controller::runLeakSelfTest,
                     onFixAction = controller::handleFixAction
                 )
-                2 -> ShieldedBrowserScreen(
+                3 -> ShieldedBrowserScreen(
                     state = state,
                     isDomainBlocked = { host -> controller.blocklistManager.isBlocked(host) },
                     onLogEvent = { msg -> controller.logStore.info("BROWSER", msg) }
                 )
-                3 -> AdvancedScreen(
+                4 -> AdvancedScreen(
                     state = state,
                     onRequestShizuku = onRequestShizuku,
                     onReprobePrivileges = { controller.refreshSystemAndPrivileges(triggerExitRefresh = false) },

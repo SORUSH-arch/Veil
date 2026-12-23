@@ -21,7 +21,7 @@ data class UpdateCheckResult(
  * Notify-only HTTPS GitHub release checker + SHA-256 verifier matching desktop core/updater.py.
  */
 object UpdateChecker {
-    const val APP_VERSION = "2.1.0"
+    const val APP_VERSION = "2.2.0"
     const val DEFAULT_UPDATE_FEED_URL =
         "https://api.github.com/repos/SORUSH-arch/Veil/releases/latest"
     const val RELEASES_PAGE_URL = "https://github.com/SORUSH-arch/Veil/releases"

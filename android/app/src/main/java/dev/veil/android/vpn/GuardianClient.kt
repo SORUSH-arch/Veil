@@ -1,0 +1,285 @@
+package dev.veil.android.vpn
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.Dns
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.Base64
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+class GuardianException(
+    message: String,
+    val statusCode: Int? = null,
+    val regionBlocked: Boolean = false
+) : RuntimeException(message)
+
+/**
+ * Custom OkHttp DNS resolver appending Fastly 151.101.* anycast fallbacks for Mozilla domains.
+ */
+class FastlyFallbackDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val base = delegate.lookup(hostname)
+        if (!isMozillaHost(hostname)) return base
+        val out = base.toMutableList()
+        val seen = base.mapNotNull { it.hostAddress }.toMutableSet()
+        for (addr in base) {
+            if (addr is Inet4Address) {
+                for (alt in fastlyFallbackIps(addr.hostAddress.orEmpty())) {
+                    if (seen.add(alt)) {
+                        runCatching { out.add(InetAddress.getByName(alt)) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    companion object {
+        private val prefixes = listOf("151.101.1.", "151.101.65.", "151.101.129.", "151.101.193.")
+        private val mozillaSuffixes = listOf("firefox.com", "mozilla.org", "mozilla.com", "mozilla.net")
+
+        fun isMozillaHost(host: String): Boolean {
+            val low = host.trim().lowercase().trimEnd('.')
+            return mozillaSuffixes.any { low == it || low.endsWith(".$it") }
+        }
+
+        fun fastlyFallbackIps(ip: String): List<String> {
+            val clean = ip.trim()
+            if (!clean.startsWith("146.75.") && !clean.startsWith("151.101.")) return emptyList()
+            val last = clean.substringAfterLast('.', "")
+            if (last.toIntOrNull() !in 0..255) return emptyList()
+            return prefixes.map { "$it$last" }.filter { it != clean }
+        }
+    }
+}
+
+class GuardianClient(
+    private val baseUrl: String = GUARDIAN_BASE_URL,
+    private val serverListUrl: String = SERVERLIST_URL,
+    private val cacheFile: File? = null,
+    private val client: OkHttpClient = defaultClient()
+) {
+    @Volatile
+    private var refusedPass: String? = null
+
+    fun markPassRefused(token: String) {
+        refusedPass = token
+    }
+
+    fun shouldRotate(pass: ProxyPass, nowMs: Long = System.currentTimeMillis()): Boolean =
+        pass.token == refusedPass || pass.shouldRotate(nowMs)
+
+    fun fetchPass(accessToken: String): Pair<ProxyPass, QuotaUsage?> {
+        val req = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}/api/v1/fpn/token")
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .header("User-Agent", FxaAuthManager.FIREFOX_UA)
+            .get()
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val usage = parseUsageHeaders(resp.headers)
+            if (!resp.isSuccessful) {
+                throw GuardianException(
+                    statusMessage(resp.code),
+                    statusCode = resp.code,
+                    regionBlocked = (resp.code == 451)
+                )
+            }
+            val raw = resp.body?.string().orEmpty()
+            val obj = Json.parseToJsonElement(raw).jsonObject
+            val token = obj["token"]?.jsonPrimitive?.content?.trim()
+                ?: throw GuardianException("Guardian response missing proxy pass token")
+            val (nbfSec, expSec) = parseJwtTimes(token)
+            val nowMs = System.currentTimeMillis()
+            val lifetimeMs = ((expSec - nbfSec).coerceAtLeast(60L)) * 1000L
+            return ProxyPass(token, nowMs, nowMs + lifetimeMs) to usage
+        }
+    }
+
+    fun fetchLocations(): List<VpnLocation> {
+        val live = runCatching {
+            val req = Request.Builder()
+                .url(serverListUrl)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string().orEmpty()
+                val parsed = parseServerListJson(raw)
+                if (parsed.isNotEmpty()) {
+                    cacheFile?.let { f ->
+                        runCatching {
+                            f.parentFile?.mkdirs()
+                            f.writeText(raw, Charsets.UTF_8)
+                        }
+                    }
+                    parsed
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+        if (!live.isNullOrEmpty()) return live
+
+        val cached = cacheFile?.takeIf { it.isFile }?.let { f ->
+            runCatching { parseServerListJson(f.readText(Charsets.UTF_8)) }.getOrNull()
+        }
+        if (!cached.isNullOrEmpty()) return cached
+        return FALLBACK_LOCATIONS
+    }
+
+    suspend fun probeLocationsConcurrent(locations: List<VpnLocation>, timeoutMs: Int = 3500): List<VpnLocation> =
+        coroutineScope {
+            locations.map { loc ->
+                async(Dispatchers.IO) {
+                    val srv = loc.servers.firstOrNull() ?: return@async loc
+                    val rtt = probeServerTlsRtt(srv, timeoutMs)
+                    loc.copy(rttMs = rtt, reachable = (rtt != null))
+                }
+            }.awaitAll()
+        }
+
+    private fun probeServerTlsRtt(server: VpnServer, timeoutMs: Int): Int? = runCatching {
+        val t0 = System.nanoTime()
+        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val sock = factory.createSocket() as SSLSocket
+        sock.use { s ->
+            val params = s.sslParameters
+            params.serverNames = listOf(SNIHostName(server.hostname))
+            s.sslParameters = params
+            s.soTimeout = timeoutMs
+            s.connect(InetSocketAddress(server.resolvedIp ?: server.hostname, server.port), timeoutMs)
+            s.startHandshake()
+            ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+        }
+    }.getOrNull()
+
+    companion object {
+        const val GUARDIAN_BASE_URL = "https://vpn.mozilla.org"
+        const val SERVERLIST_URL =
+            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"
+
+        val FALLBACK_LOCATIONS: List<VpnLocation> = listOf(
+            VpnLocation("REC", "Nearest Hub (Anycast)", listOf(VpnServer("global.ppm.mozilla.org", 443, countryCode = "REC")), free = true),
+            VpnLocation("US", "United States", listOf(VpnServer("us.ppm.mozilla.org", 443, countryCode = "US")), free = true),
+            VpnLocation("DE", "Germany", listOf(VpnServer("de.ppm.mozilla.org", 443, countryCode = "DE")), free = true),
+            VpnLocation("JP", "Japan", listOf(VpnServer("jp.ppm.mozilla.org", 443, countryCode = "JP")), free = true),
+            VpnLocation("AU", "Australia", listOf(VpnServer("au.ppm.mozilla.org", 443, countryCode = "AU")), free = true),
+            VpnLocation("AR", "Argentina", listOf(VpnServer("ar.ppm.mozilla.org", 443, countryCode = "AR")), free = true),
+            VpnLocation("ZA", "South Africa", listOf(VpnServer("za.ppm.mozilla.org", 443, countryCode = "ZA")), free = true)
+        )
+
+        fun parseJwtTimes(jwt: String): Pair<Long, Long> {
+            val now = System.currentTimeMillis() / 1000L
+            val parts = jwt.split('.')
+            if (parts.size < 2) return now to (now + 600L)
+            return runCatching {
+                val decoded = Base64.getUrlDecoder().decode(parts[1])
+                val obj = Json.parseToJsonElement(String(decoded, Charsets.UTF_8)).jsonObject
+                val nbf = obj["nbf"]?.jsonPrimitive?.longOrNull ?: obj["iat"]?.jsonPrimitive?.longOrNull ?: now
+                val exp = obj["exp"]?.jsonPrimitive?.longOrNull ?: (nbf + 600L)
+                if (exp > nbf) nbf to exp else now to (now + 600L)
+            }.getOrDefault(now to (now + 600L))
+        }
+
+        fun parseUsageHeaders(headers: Headers): QuotaUsage? {
+            val rem = (headers["x-quota-remaining"] ?: headers["x-bandwidth-remaining"])?.trim()?.toLongOrNull()
+            val lim = (headers["x-quota-limit"] ?: headers["x-bandwidth-limit"])?.trim()?.toLongOrNull()
+            if (rem == null || lim == null || lim <= 0L) return null
+            val reset = (headers["x-quota-reset"] ?: headers["x-bandwidth-reset"]).orEmpty().trim()
+            return QuotaUsage(remainingBytes = rem.coerceIn(0L, lim), limitBytes = lim, resetIso = reset)
+        }
+
+        fun parseServerListJson(rawJson: String): List<VpnLocation> {
+            val root = runCatching { Json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
+            val data = root["data"]?.jsonArray ?: return emptyList()
+            val byCode = linkedMapOf<String, Pair<String, MutableList<VpnServer>>>()
+
+            for (elem in data) {
+                val rec = elem as? JsonObject ?: continue
+                val code = (rec["code"] ?: rec["country_code"])?.jsonPrimitive?.content?.trim()?.uppercase()
+                    ?.takeIf(String::isNotEmpty) ?: continue
+                val name = if (code == "REC") "Nearest Hub (Anycast)"
+                else (rec["name"] ?: rec["country"])?.jsonPrimitive?.content?.trim()?.ifEmpty { code } ?: code
+
+                val servers = mutableListOf<VpnServer>()
+                rec["cities"]?.jsonArray?.forEach { cElem ->
+                    val cObj = cElem as? JsonObject ?: return@forEach
+                    val cityName = cObj["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+                    cObj["servers"]?.jsonArray?.forEach { sElem ->
+                        parseServerEntry(sElem as? JsonObject, cityName, code)?.let(servers::add)
+                    }
+                }
+                rec["servers"]?.jsonArray?.forEach { sElem ->
+                    parseServerEntry(sElem as? JsonObject, "", code)?.let(servers::add)
+                }
+                if (servers.isEmpty()) continue
+                val existing = byCode[code]
+                if (existing != null) {
+                    val seen = existing.second.map { it.hostname to it.port }.toMutableSet()
+                    servers.filter { seen.add(it.hostname to it.port) }.forEach(existing.second::add)
+                } else {
+                    byCode[code] = name to servers
+                }
+            }
+
+            return byCode.map { (code, pair) ->
+                val (name, list) = pair
+                val usable = list.filterNot { it.quarantined }.ifEmpty { list }
+                VpnLocation(
+                    code = code,
+                    name = name,
+                    servers = usable,
+                    free = code in FREE_LOCATION_CODES
+                )
+            }.sortedWith(compareBy<VpnLocation>({ if (it.code == "REC") 0 else if (it.free) 1 else 2 }, { it.name }))
+        }
+
+        private fun parseServerEntry(obj: JsonObject?, city: String, cc: String): VpnServer? {
+            if (obj == null) return null
+            val host = (obj["hostname"] ?: obj["host"])?.jsonPrimitive?.content?.trim()?.takeIf(String::isNotEmpty)
+                ?: return null
+            val port = obj["port"]?.jsonPrimitive?.intOrNull?.takeIf { it in 1..65535 } ?: 443
+            val quarantined = obj["quarantined"]?.jsonPrimitive?.booleanOrNull ?: false
+            return VpnServer(hostname = host, port = port, quarantined = quarantined, city = city, countryCode = cc)
+        }
+
+        private fun statusMessage(code: Int): String = when (code) {
+            401 -> "Mozilla login rejected (token invalid or expired)"
+            403 -> "Account not entitled to Firefox VPN"
+            429 -> "Monthly 50 GB free VPN quota exceeded"
+            451 -> "Firefox VPN unavailable in this region — configure a Cloudflare Bridge"
+            else -> "Guardian HTTP $code"
+        }
+
+        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .dns(FastlyFallbackDns())
+            .build()
+    }
+}

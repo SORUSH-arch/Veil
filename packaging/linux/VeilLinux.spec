@@ -72,7 +72,11 @@ DAEMON_EXCLUDES = COMMON_EXCLUDES + QT_EXCLUDES + [
     "httpx",
     "httpcore",
     "h11",
+    "h2",
+    "hpack",
+    "hyperframe",
     "socksio",
+    "core.vpn",
     "backends.linux.session",
     "backends.linux.net_events",
 ]
@@ -84,10 +88,16 @@ shared_datas = [
     (str(REPO_ROOT / "assets" / "check_mark.png"), "assets"),
     (str(REPO_ROOT / "assets" / "check_mark_dark.png"), "assets"),
 ]
+_vpn_bin_dir = REPO_ROOT / "build" / "vpn_bin"
+if (_vpn_bin_dir / "tun2socks").is_file():
+    shared_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
 shared_datas += collect_data_files("tzdata")
 
 tray_hiddenimports = (
-    ["socksio"] + collect_submodules("backends.linux") + collect_submodules("websockets")
+    ["socksio", "h2", "hpack", "hyperframe"]
+    + collect_submodules("backends.linux")
+    + collect_submodules("websockets")
+    + collect_submodules("core.vpn")
 )
 daemon_hiddenimports = [
     "backends.linux",

@@ -31,6 +31,9 @@ ALLOWED_METHODS: frozenset[str] = frozenset(
         "set_webrtc_udp_block",
         "set_ipv6_guard",
         "set_kill_switch",
+        "start_vpn_tunnel",
+        "stop_vpn_tunnel",
+        "get_vpn_tunnel_status",
         "pause_network_layers",
         "resume_network_layers",
         "flush_dns",
@@ -133,6 +136,29 @@ def _validate_cidrs(raw: Any) -> list[str]:
     return out
 
 
+def _validate_endpoint_ips(raw: Any, field_name: str = "vpn_endpoints") -> list[str]:
+    if not isinstance(raw, list):
+        raise IPCValidationError(f"{field_name} must be a list of IP strings")
+    if len(raw) > 32:
+        raise IPCValidationError(f"{field_name} exceeds maximum of 32 entries")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise IPCValidationError(f"Each {field_name} entry must be an IP string")
+        try:
+            addr = ipaddress.ip_address(item.strip())
+        except ValueError as exc:
+            raise IPCValidationError(f"Invalid IP in {field_name} {item!r}: {exc}") from exc
+        out.append(str(addr))
+    return out
+
+
+def _validate_single_abs_binary(raw: Any, *, target_os: str | None = None) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise IPCValidationError("tun_binary_path must be a non-empty absolute path string")
+    return _validate_abs_exe_paths([raw], target_os=target_os)[0]
+
+
 def _validate_vpn_interface(val: Any) -> str | int:
     if isinstance(val, bool):
         raise IPCValidationError("vpn_interface must be an interface name or non-negative integer")
@@ -189,6 +215,7 @@ def validate_rpc_request(raw: Any, *, target_os: str | None = None) -> RPCReques
         "resume_network_layers",
         "flush_dns",
         "restore_all_defaults",
+        "get_vpn_tunnel_status",
     ):
         _require_keys(params, allowed=frozenset())
 
@@ -280,6 +307,7 @@ def validate_rpc_request(raw: Any, *, target_os: str | None = None) -> RPCReques
                     "vpn_luid",
                     "vpn_interface",
                     "vpn_app_paths",
+                    "vpn_endpoints",
                     "mode",
                 }
             ),
@@ -305,11 +333,57 @@ def validate_rpc_request(raw: Any, *, target_os: str | None = None) -> RPCReques
             clean["vpn_app_paths"] = _validate_abs_exe_paths(
                 params["vpn_app_paths"], target_os=target_os
             )
+        if "vpn_endpoints" in params and params["vpn_endpoints"] is not None:
+            clean["vpn_endpoints"] = _validate_endpoint_ips(
+                params["vpn_endpoints"], "vpn_endpoints"
+            )
         if "mode" in params:
             mode = params["mode"]
             if mode not in ("tunnel", "proxy_app_allowlist"):
                 raise IPCValidationError(f"Invalid kill switch mode: {mode!r}")
             clean["mode"] = mode
+
+    elif method == "start_vpn_tunnel":
+        _require_keys(
+            params,
+            allowed=frozenset(
+                {
+                    "proxy_host",
+                    "proxy_port",
+                    "pinned_endpoints",
+                    "tun_binary_path",
+                    "enable_kill_switch",
+                    "lan_exclusion",
+                    "lan_mdns_allow",
+                    "custom_lan_cidrs",
+                    "block_ipv6",
+                }
+            ),
+        )
+        host = params.get("proxy_host", "127.0.0.1")
+        if not isinstance(host, str) or host.strip() != "127.0.0.1":
+            raise IPCValidationError("start_vpn_tunnel proxy_host must be '127.0.0.1'")
+        clean["proxy_host"] = "127.0.0.1"
+        port = _require_strict_int(params.get("proxy_port"), "proxy_port")
+        if not (1024 <= port <= 65535):
+            raise IPCValidationError("start_vpn_tunnel proxy_port must be in 1024..65535")
+        clean["proxy_port"] = port
+        clean["pinned_endpoints"] = _validate_endpoint_ips(
+            params.get("pinned_endpoints", []), "pinned_endpoints"
+        )
+        clean["tun_binary_path"] = _validate_single_abs_binary(
+            params.get("tun_binary_path"), target_os=target_os
+        )
+        clean["enable_kill_switch"] = _require_bool(params, "enable_kill_switch", default=True)
+        clean["lan_exclusion"] = _require_bool(params, "lan_exclusion", default=True)
+        clean["lan_mdns_allow"] = _require_bool(params, "lan_mdns_allow", default=False)
+        if "custom_lan_cidrs" in params and params["custom_lan_cidrs"] is not None:
+            clean["custom_lan_cidrs"] = _validate_cidrs(params["custom_lan_cidrs"])
+        clean["block_ipv6"] = _require_bool(params, "block_ipv6", default=True)
+
+    elif method == "stop_vpn_tunnel":
+        _require_keys(params, allowed=frozenset({"keep_kill_switch"}))
+        clean["keep_kill_switch"] = _require_bool(params, "keep_kill_switch", default=False)
 
     elif method == "pause_network_layers":
         _require_keys(params, allowed=frozenset({"duration_sec"}))

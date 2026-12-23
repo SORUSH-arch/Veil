@@ -56,11 +56,13 @@ class VeilShieldWidgetProvider : AppWidgetProvider() {
         private fun buildRemoteViews(context: Context, state: VeilUiState?): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_veil_shield)
 
-            val (titleText, titleColor) = when (state?.shieldState) {
-                ShieldState.PROTECTED -> "Veil • Protected" to Color.parseColor("#10B981")
-                ShieldState.PARTIAL -> "Veil • Partial / Alert" to Color.parseColor("#F59E0B")
-                ShieldState.PAUSED -> "Veil • Paused" to Color.parseColor("#D97706")
-                ShieldState.OFFLINE -> "Veil • Offline" to Color.parseColor("#EF4444")
+            val (titleText, titleColor) = when {
+                state?.builtInVpnActive == true ->
+                    "Veil VPN • ${state.vpnStatus.locationName.ifBlank { "Connected" }}" to Color.parseColor("#10B981")
+                state?.shieldState == ShieldState.PROTECTED -> "Veil • Protected" to Color.parseColor("#10B981")
+                state?.shieldState == ShieldState.PARTIAL -> "Veil • Partial / Alert" to Color.parseColor("#F59E0B")
+                state?.shieldState == ShieldState.PAUSED -> "Veil • Paused" to Color.parseColor("#D97706")
+                state?.shieldState == ShieldState.OFFLINE -> "Veil • Offline" to Color.parseColor("#EF4444")
                 else -> "Veil • Ready" to Color.parseColor("#94A3B8")
             }
 

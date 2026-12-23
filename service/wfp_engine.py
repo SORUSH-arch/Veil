@@ -33,6 +33,7 @@ _VPN_TUNNEL_IF_TYPES: frozenset[int] = frozenset(
     {IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL}
 )
 _VPN_ALIAS_KEYWORDS: tuple[str, ...] = (
+    "veilvpn",
     "wintun",
     "wireguard",
     "wg",
@@ -143,6 +144,19 @@ def _validate_cidrs(cidrs: Sequence[str]) -> list[ipaddress.IPv4Network | ipaddr
     return out
 
 
+def _validate_endpoints(
+    endpoints: Sequence[str],
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[str] = set()
+    for raw in endpoints:
+        addr = ipaddress.ip_address(raw.strip())
+        if str(addr) not in seen:
+            seen.add(str(addr))
+            out.append(addr)
+    return out
+
+
 def build_kill_switch_plan(
     *,
     mode: str = "tunnel",
@@ -151,12 +165,14 @@ def build_kill_switch_plan(
     custom_lan_cidrs: Sequence[str] = (),
     vpn_luid: int | None = None,
     vpn_app_paths: Sequence[str] = (),
+    vpn_endpoints: Sequence[str] = (),
 ) -> list[WFPFilterSpec]:
     """Build deterministic weighted WFP Kill Switch filters honoring LAN/loopback invariants."""
     if mode not in ("tunnel", "proxy_app_allowlist"):
         raise ValueError(f"Invalid kill switch mode: {mode!r}")
     valid_apps = _validate_exe_paths(vpn_app_paths)
     valid_custom_nets = _validate_cidrs(custom_lan_cidrs)
+    valid_endpoints = _validate_endpoints(vpn_endpoints)
 
     filters: list[WFPFilterSpec] = []
 
@@ -255,6 +271,33 @@ def build_kill_switch_plan(
                     (("ale_app_id", exe_path),),
                 )
             )
+
+    # Weight 12: Exact pinned VPN upstream endpoint IPs (/32 or /128) for built-in tunnel mode.
+    for ep in valid_endpoints:
+        if isinstance(ep, ipaddress.IPv4Address):
+            cidr = f"{ep}/32"
+            for layer in (LAYER_ALE_CONNECT_V4, LAYER_ALE_RECV_V4):
+                filters.append(
+                    WFPFilterSpec(
+                        f"Veil Permit VPN Endpoint v4 {ep}",
+                        layer,
+                        "PERMIT",
+                        12,
+                        (("remote_cidr", cidr),),
+                    )
+                )
+        else:
+            cidr = f"{ep}/128"
+            for layer in (LAYER_ALE_CONNECT_V6, LAYER_ALE_RECV_V6):
+                filters.append(
+                    WFPFilterSpec(
+                        f"Veil Permit VPN Endpoint v6 {ep}",
+                        layer,
+                        "PERMIT",
+                        12,
+                        (("remote_cidr", cidr),),
+                    )
+                )
 
     # Weight 11: Optional LAN / RFC 1918 / RFC 3927 link-local / IPv6 ULA & link-local preservation.
     if lan_exclusion:
@@ -985,6 +1028,7 @@ class WFPEngine:
         custom_lan_cidrs: Sequence[str] = (),
         vpn_luid: int | None = None,
         vpn_app_paths: Sequence[str] = (),
+        vpn_endpoints: Sequence[str] = (),
     ) -> dict[str, Any]:
         if not is_admin():
             raise PermissionError("Administrator/Service privileges required for WFP Kill Switch.")
@@ -992,7 +1036,8 @@ class WFPEngine:
         if mode == "tunnel" and effective_luid is None:
             effective_luid = self._detect_vpn_luid()
         app_list = list(vpn_app_paths)
-        if mode == "tunnel" and effective_luid is None and not app_list:
+        endpoint_list = list(vpn_endpoints)
+        if mode == "tunnel" and effective_luid is None and not app_list and not endpoint_list:
             raise RuntimeError(
                 "No active VPN tunnel interface or allowlisted VPN executable detected. "
                 "Connect your VPN first or add your VPN executable under Advanced to avoid "
@@ -1010,6 +1055,7 @@ class WFPEngine:
             custom_lan_cidrs=custom_lan_cidrs,
             vpn_luid=effective_luid,
             vpn_app_paths=app_list,
+            vpn_endpoints=endpoint_list,
         )
         self.disable_kill_switch()
         handle, conflict = self._apply_plan(
@@ -1045,6 +1091,7 @@ class WFPEngine:
                     "custom_lan_cidrs": list(custom_lan_cidrs),
                     "vpn_luid": effective_luid,
                     "vpn_app_paths": app_list,
+                    "vpn_endpoints": endpoint_list,
                 }
             },
         )

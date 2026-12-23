@@ -84,6 +84,9 @@ def reconcile_on_startup(
         backend.store.commit_transaction()
         actions.append(f"cleared_dirty_tx:{dirty.get('name', 'unknown')}")
 
+    if backend.store.get_subsystem("vpn_tunnel") is not None and not backend.tunnel.active:
+        actions.extend(backend.tunnel.cleanup_stale_tunnel())
+
     pause_until = backend.store.get_pause_until()
     if pause_until:
         try:
@@ -174,6 +177,8 @@ class VeilWindowsService:
         del event_type, event_data, context
         if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_PRESHUTDOWN):
             self._report_status(SERVICE_STOP_PENDING, wait_hint=5000)
+            with contextlib.suppress(Exception):
+                self.backend.stop_vpn_tunnel(keep_kill_switch=False)
             self.server.stop()
             return 0
         return 120  # ERROR_CALL_NOT_IMPLEMENTED

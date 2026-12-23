@@ -133,6 +133,7 @@ class WindowsPlatformBackend:
         vpn_interface: str | int | None = None,
         vpn_luid: int | None = None,
         vpn_app_paths: list[str] | None = None,
+        vpn_endpoints: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
@@ -147,10 +148,42 @@ class WindowsPlatformBackend:
             lan_exclusion=lan_exclusion,
             vpn_luid=luid,
             vpn_app_paths=vpn_app_paths,
+            vpn_endpoints=vpn_endpoints,
             lan_mdns_allow=lan_mdns_allow,
             custom_lan_cidrs=custom_lan_cidrs,
             mode=mode,
         )
+
+    def start_vpn_tunnel(
+        self,
+        *,
+        proxy_host: str = "127.0.0.1",
+        proxy_port: int = 1080,
+        pinned_endpoints: list[str] | None = None,
+        tun_binary_path: str = "",
+        enable_kill_switch: bool = True,
+        lan_exclusion: bool = True,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        block_ipv6: bool = True,
+    ) -> dict[str, Any]:
+        return self._inner.start_vpn_tunnel(
+            proxy_host=proxy_host,
+            proxy_port=proxy_port,
+            pinned_endpoints=pinned_endpoints,
+            tun_binary_path=tun_binary_path,
+            enable_kill_switch=enable_kill_switch,
+            lan_exclusion=lan_exclusion,
+            lan_mdns_allow=lan_mdns_allow,
+            custom_lan_cidrs=custom_lan_cidrs,
+            block_ipv6=block_ipv6,
+        )
+
+    def stop_vpn_tunnel(self, *, keep_kill_switch: bool = False) -> dict[str, Any]:
+        return self._inner.stop_vpn_tunnel(keep_kill_switch=keep_kill_switch)
+
+    def get_vpn_tunnel_status(self) -> dict[str, Any]:
+        return self._inner.get_vpn_tunnel_status()
 
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
         return self._inner.pause_network_layers(duration_sec)

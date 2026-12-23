@@ -19,6 +19,7 @@ from core.paths import get_service_state_file
 from core.pause_manager import NetworkPauseManager
 from core.state_store import StateStore
 from core.sys_utils import flush_dns_cache, is_admin
+from core.vpn_tunnel import SystemTunnelManager
 from core.win_firewall import (
     disable_webrtc_firewall,
     enable_webrtc_firewall,
@@ -68,10 +69,26 @@ class PrivilegedBackend(Protocol):
         lan_exclusion: bool = True,
         vpn_luid: int | None = None,
         vpn_app_paths: list[str] | None = None,
+        vpn_endpoints: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
     ) -> dict[str, Any]: ...
+    def start_vpn_tunnel(
+        self,
+        *,
+        proxy_host: str = "127.0.0.1",
+        proxy_port: int = 1080,
+        pinned_endpoints: list[str] | None = None,
+        tun_binary_path: str = "",
+        enable_kill_switch: bool = True,
+        lan_exclusion: bool = True,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        block_ipv6: bool = True,
+    ) -> dict[str, Any]: ...
+    def stop_vpn_tunnel(self, *, keep_kill_switch: bool = False) -> dict[str, Any]: ...
+    def get_vpn_tunnel_status(self) -> dict[str, Any]: ...
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]: ...
     def resume_network_layers(self) -> dict[str, Any]: ...
     def flush_dns(self) -> dict[str, Any]: ...
@@ -86,10 +103,16 @@ class LocalPrivilegedBackend:
         store: StateStore | None = None,
         *,
         wfp_engine: WFPEngine | None = None,
+        tunnel_manager: SystemTunnelManager | None = None,
         enable_pause_timer: bool = True,
     ) -> None:
         self.store = store if store is not None else StateStore(get_service_state_file())
         self.wfp = wfp_engine if wfp_engine is not None else WFPEngine(store=self.store)
+        self.tunnel = (
+            tunnel_manager
+            if tunnel_manager is not None
+            else SystemTunnelManager(store=self.store, platform_name="windows")
+        )
         self._last_ks_kwargs: dict[str, Any] = {}
         self._last_v6_kwargs: dict[str, Any] = {}
         self.pause_manager = NetworkPauseManager(
@@ -204,6 +227,7 @@ class LocalPrivilegedBackend:
             "location_audit": audit_location_state(include_hkcu=False),
             "smhnr_disabled": is_smhnr_disabled(),
             "wfp": self.wfp.status(),
+            "vpn_tunnel": self.tunnel.status(),
             "ipv6_transitions": audit_ipv6_transitions(),
             "pause": pause_stat,
             "pause_until_utc": pause_stat["pause_until_utc"],
@@ -326,6 +350,7 @@ class LocalPrivilegedBackend:
         vpn_luid: int | None = None,
         vpn_interface: str | int | None = None,
         vpn_app_paths: list[str] | None = None,
+        vpn_endpoints: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
@@ -343,9 +368,74 @@ class LocalPrivilegedBackend:
                 "custom_lan_cidrs": list(custom_lan_cidrs or ()),
                 "vpn_luid": resolved_luid,
                 "vpn_app_paths": list(vpn_app_paths or ()),
+                "vpn_endpoints": list(vpn_endpoints or ()),
             }
             return self.wfp.enable_kill_switch(**self._last_ks_kwargs)
         return self.wfp.disable_kill_switch()
+
+    def start_vpn_tunnel(
+        self,
+        *,
+        proxy_host: str = "127.0.0.1",
+        proxy_port: int = 1080,
+        pinned_endpoints: list[str] | None = None,
+        tun_binary_path: str = "",
+        enable_kill_switch: bool = True,
+        lan_exclusion: bool = True,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        block_ipv6: bool = True,
+    ) -> dict[str, Any]:
+        pins = list(pinned_endpoints or ())
+        res = self.tunnel.start(
+            proxy_host=proxy_host,
+            proxy_port=proxy_port,
+            pinned_endpoints=pins,
+            tun_binary_path=tun_binary_path,
+            block_ipv6=block_ipv6,
+        )
+        ks_active = False
+        v6_active = False
+        try:
+            if block_ipv6:
+                v6_res = self.set_ipv6_guard(
+                    True, allow_tunneled_v6=False, vpn_luid=res.get("luid")
+                )
+                v6_active = bool(v6_res.get("enabled", False))
+            if enable_kill_switch:
+                ks_res = self.set_kill_switch(
+                    True,
+                    lan_exclusion=lan_exclusion,
+                    vpn_luid=res.get("luid"),
+                    vpn_endpoints=pins,
+                    lan_mdns_allow=lan_mdns_allow,
+                    custom_lan_cidrs=custom_lan_cidrs,
+                    mode="tunnel",
+                )
+                ks_active = bool(ks_res.get("enabled", False))
+        except Exception:
+            self.tunnel.stop()
+            raise
+        res["kill_switch_active"] = ks_active
+        res["ipv6_guard_active"] = v6_active
+        return res
+
+    def stop_vpn_tunnel(self, *, keep_kill_switch: bool = False) -> dict[str, Any]:
+        res = self.tunnel.stop()
+        if not keep_kill_switch:
+            if self.wfp.kill_switch_active or self.store.get_subsystem("kill_switch"):
+                self.wfp.disable_kill_switch()
+            if self.wfp.ipv6_guard_active or self.store.get_subsystem("ipv6_guard"):
+                self.wfp.disable_ipv6_guard()
+        res["kill_switch_active"] = self.wfp.kill_switch_active
+        res["ipv6_guard_active"] = self.wfp.ipv6_guard_active
+        return res
+
+    def get_vpn_tunnel_status(self) -> dict[str, Any]:
+        st = self.tunnel.status()
+        st["kill_switch_active"] = self.wfp.kill_switch_active
+        st["ipv6_guard_active"] = self.wfp.ipv6_guard_active
+        return st
 
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
         return self.pause_manager.pause(duration_sec=duration_sec)
@@ -365,6 +455,13 @@ class LocalPrivilegedBackend:
             self.store.set_pause_until(None)
             self.store.clear_after_restore("pause")
             self.store.clear_after_restore("pause_wfp_kwargs")
+
+            if self.tunnel.active or self.store.get_subsystem("vpn_tunnel"):
+                try:
+                    self.tunnel.stop()
+                    notes.append("Built-in VPN tunnel restored")
+                except Exception as exc:
+                    errors.append(f"VpnTunnel: {exc}")
 
             if self.wfp.kill_switch_active or self.store.get_subsystem("kill_switch"):
                 try:

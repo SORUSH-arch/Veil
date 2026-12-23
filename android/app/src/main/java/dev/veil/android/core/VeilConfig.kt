@@ -46,7 +46,11 @@ data class VeilConfig(
     val enableLocationGuard: Boolean = false,
     val lanExclusion: Boolean = true,
     val customLanCidrs: List<String> = emptyList(),
-    val providerOrder: List<String> = KNOWN_PROVIDERS
+    val providerOrder: List<String> = KNOWN_PROVIDERS,
+    val vpnLocation: String = "fastest",
+    val vpnBridgeUrl: String = "",
+    val vpnBlockTrackers: Boolean = true,
+    val vpnBypassDomains: List<String> = emptyList()
 ) {
     fun validated(): VeilConfig {
         require(schemaVersion == CONFIG_SCHEMA_VERSION) {
@@ -108,6 +112,16 @@ data class VeilConfig(
             require(vpnAppUidOverride >= 0) { "VPN app UID override must be >= 0" }
         }
 
+        val cleanVpnLoc = vpnLocation.trim().ifEmpty { "fastest" }
+        val cleanVpnBridge = vpnBridgeUrl.trim()
+        if (cleanVpnBridge.isNotEmpty()) {
+            val lower = cleanVpnBridge.lowercase()
+            require(lower.startsWith("https://") || lower.startsWith("wss://")) {
+                "Cloudflare Bridge URL must start with https:// or wss://"
+            }
+        }
+        val cleanVpnBypassDomains = vpnBypassDomains.mapNotNull(::sanitizeDomain).distinct()
+
         return copy(
             preset = normalizedPreset,
             customLanCidrs = validCidrs,
@@ -119,7 +133,10 @@ data class VeilConfig(
             customBlockedDomains = cleanBlocked,
             customAllowedDomains = cleanAllowed,
             localDnsBypassApps = cleanBypass,
-            preferredPrivateDnsHost = cleanPrivateDns
+            preferredPrivateDnsHost = cleanPrivateDns,
+            vpnLocation = cleanVpnLoc,
+            vpnBridgeUrl = cleanVpnBridge,
+            vpnBypassDomains = cleanVpnBypassDomains
         )
     }
 

@@ -476,6 +476,11 @@ def check_local_integrity(
 
     fw = backend_status.get("firewall") or backend_status.get("wfp") or {}
     fw_engine = str(fw.get("engine") or "WFP")
+    vpn_tun = backend_status.get("vpn_tunnel") or {}
+    if isinstance(vpn_tun, dict) and vpn_tun.get("active"):
+        iface_lbl = str(vpn_tun.get("interface") or "TUN")
+        dns_lbl = str(vpn_tun.get("dns_mode") or "in-tunnel DoH")
+        notes.append(f"Veil Built-in VPN: Active ({iface_lbl}, {dns_lbl})")
     if fw.get("kill_switch_active"):
         notes.append(f"{fw_engine} Kill Switch: ON ({fw.get('kill_switch_filters', 0)} filters)")
     elif (fw.get("vpn_coexistence") or {}).get("conflict"):

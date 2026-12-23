@@ -14,6 +14,7 @@ from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
 VALID_PRESETS: frozenset[str] = frozenset({"standard", "strict", "custom"})
+VALID_VPN_MODES: frozenset[str] = frozenset({"whole_system", "proxy_only"})
 KNOWN_PROVIDERS: tuple[str, ...] = ("geojs", "ipwho", "ipapi", "ipinfo")
 
 
@@ -38,6 +39,15 @@ class UserConfig:
     start_minimized: bool = True
     restore_on_quit: bool = False
     window_geometry_b64: str = ""
+    vpn_tunnel_mode: str = "whole_system"
+    vpn_location: str = "fastest"
+    vpn_proxy_port: int = 1080
+    vpn_auto_kill_switch: bool = True
+    vpn_masque_udp: bool = True
+    vpn_block_trackers_in_tunnel: bool = True
+    vpn_bridge_url: str = ""
+    vpn_bypass_domains: list[str] = field(default_factory=list)
+    vpn_share_lan: bool = False
 
     def validate(self, *, target_os: str | None = None) -> None:
         if self.schema_version != CONFIG_SCHEMA_VERSION:
@@ -91,6 +101,20 @@ class UserConfig:
 
         self.electron_apps = [
             app.strip() for app in self.electron_apps if isinstance(app, str) and app.strip()
+        ]
+
+        if self.vpn_tunnel_mode not in VALID_VPN_MODES:
+            raise ValueError(f"Invalid vpn_tunnel_mode: {self.vpn_tunnel_mode!r}")
+        if not (1024 <= self.vpn_proxy_port <= 65535):
+            raise ValueError(f"vpn_proxy_port must be in 1024..65535: {self.vpn_proxy_port}")
+        self.vpn_location = self.vpn_location.strip() or "fastest"
+        self.vpn_bridge_url = self.vpn_bridge_url.strip()
+        if self.vpn_bridge_url and not self.vpn_bridge_url.lower().startswith("https://"):
+            raise ValueError("vpn_bridge_url must start with https://")
+        self.vpn_bypass_domains = [
+            d.strip().lower().lstrip("*.")
+            for d in self.vpn_bypass_domains
+            if isinstance(d, str) and d.strip()
         ]
 
     def to_dict(self) -> dict[str, Any]:

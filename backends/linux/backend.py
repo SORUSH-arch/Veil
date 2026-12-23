@@ -18,6 +18,7 @@ from core.paths import get_service_state_file
 from core.pause_manager import NetworkPauseManager
 from core.platform_protocol import LINUX_CAPABILITIES, PlatformBackend, PlatformCapabilities
 from core.state_store import StateCorruptionError, StateStore
+from core.vpn_tunnel import SystemTunnelManager
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,15 @@ class LinuxPlatformBackend:
         timezone: LinuxTimezoneManager | None = None,
         hosts: LinuxHostsBlocker | None = None,
         browser_policies: LinuxBrowserPolicyManager | None = None,
+        tunnel_manager: SystemTunnelManager | None = None,
         enable_pause_timer: bool = True,
     ) -> None:
         self.store = store if store is not None else StateStore(get_service_state_file())
+        self.tunnel = (
+            tunnel_manager
+            if tunnel_manager is not None
+            else SystemTunnelManager(store=self.store, platform_name="linux")
+        )
         self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
         self.firewall = (
             firewall
@@ -178,6 +185,7 @@ class LinuxPlatformBackend:
             "active_iana_tz": active_tz,
             "active_tz_display": active_tz,
             "firewall": fw_status,
+            "vpn_tunnel": self.tunnel.status(),
             "webrtc_firewall": self.firewall.webrtc_block_active,
             "hosts_blocker": self.hosts.is_enabled(),
             "browser_policies": self.browser_policies.get_status(),
@@ -296,6 +304,7 @@ class LinuxPlatformBackend:
         lan_exclusion: bool = True,
         vpn_interface: str | int | None = None,
         vpn_app_paths: list[str] | None = None,
+        vpn_endpoints: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
@@ -307,10 +316,74 @@ class LinuxPlatformBackend:
                 "vpn_interface": vpn_interface,
                 "lan_mdns_allow": lan_mdns_allow,
                 "custom_lan_cidrs": list(custom_lan_cidrs or ()),
+                "vpn_endpoints": list(vpn_endpoints or ()),
                 "mode": mode,
             }
             return self.firewall.enable_kill_switch(**self._last_ks_kwargs)
         return self.firewall.disable_kill_switch()
+
+    def start_vpn_tunnel(
+        self,
+        *,
+        proxy_host: str = "127.0.0.1",
+        proxy_port: int = 1080,
+        pinned_endpoints: list[str] | None = None,
+        tun_binary_path: str = "",
+        enable_kill_switch: bool = True,
+        lan_exclusion: bool = True,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        block_ipv6: bool = True,
+    ) -> dict[str, Any]:
+        pins = list(pinned_endpoints or ())
+        res = self.tunnel.start(
+            proxy_host=proxy_host,
+            proxy_port=proxy_port,
+            pinned_endpoints=pins,
+            tun_binary_path=tun_binary_path,
+            block_ipv6=block_ipv6,
+        )
+        iface = str(res.get("interface") or "")
+        ks_active = False
+        v6_active = False
+        try:
+            if block_ipv6:
+                v6_res = self.set_ipv6_guard(True, allow_tunneled_v6=False, vpn_interface=iface)
+                v6_active = bool(v6_res.get("enabled", False))
+            if enable_kill_switch:
+                ks_res = self.set_kill_switch(
+                    True,
+                    lan_exclusion=lan_exclusion,
+                    vpn_interface=iface,
+                    vpn_endpoints=pins,
+                    lan_mdns_allow=lan_mdns_allow,
+                    custom_lan_cidrs=custom_lan_cidrs,
+                    mode="tunnel",
+                )
+                ks_active = bool(ks_res.get("enabled", False))
+        except Exception:
+            self.tunnel.stop()
+            raise
+        res["kill_switch_active"] = ks_active
+        res["ipv6_guard_active"] = v6_active
+        return res
+
+    def stop_vpn_tunnel(self, *, keep_kill_switch: bool = False) -> dict[str, Any]:
+        res = self.tunnel.stop()
+        if not keep_kill_switch:
+            if self.firewall.kill_switch_active or self.store.get_subsystem("kill_switch"):
+                self.firewall.disable_kill_switch()
+            if self.firewall.ipv6_guard_active or self.store.get_subsystem("ipv6_guard"):
+                self.firewall.disable_ipv6_guard()
+        res["kill_switch_active"] = self.firewall.kill_switch_active
+        res["ipv6_guard_active"] = self.firewall.ipv6_guard_active
+        return res
+
+    def get_vpn_tunnel_status(self) -> dict[str, Any]:
+        st = self.tunnel.status()
+        st["kill_switch_active"] = self.firewall.kill_switch_active
+        st["ipv6_guard_active"] = self.firewall.ipv6_guard_active
+        return st
 
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]:
         return self.pause_manager.pause(duration_sec=duration_sec)
@@ -337,6 +410,9 @@ class LinuxPlatformBackend:
             self.firewall.cleanup_orphaned_tables()
             self.store.commit_transaction()
             actions.append(f"cleaned_dirty_tx:{dirty.get('name', 'unknown')}")
+
+        if self.store.get_subsystem("vpn_tunnel") is not None and not self.tunnel.active:
+            actions.extend(self.tunnel.cleanup_stale_tunnel())
 
         if (
             self.store.get_subsystem("kill_switch") is not None
@@ -385,6 +461,7 @@ class LinuxPlatformBackend:
         self.store.clear_after_restore("pause_fw_kwargs")
 
         for label, fn in (
+            ("Built-in VPN tunnel restored", self.tunnel.stop),
             ("Kill Switch cleared", self.firewall.disable_kill_switch),
             ("IPv6 guard cleared", self.firewall.disable_ipv6_guard),
             ("WebRTC firewall cleared", self.firewall.disable_webrtc_block),

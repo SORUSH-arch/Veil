@@ -54,9 +54,13 @@ from core.updater import (
     RELEASES_PAGE_URL,
     check_for_updates,
 )
+from core.vpn.bridge import test_bridge_url
+from core.vpn.manager import VeilVpnManager
+from core.vpn.models import VpnRuntimeStatus
 from ui.activity_log import ActivityLogPanel
 from ui.icons import make_tray_state_icon
 from ui.theme import apply_platform_theme, is_dark_color_scheme
+from ui.vpn_panel import VpnControlPanel
 from ui.widgets import (
     DiagnosticsDialog,
     ErrorBanner,
@@ -146,6 +150,7 @@ class VeilMainWindow(QWidget):
         session_adapter: UserSessionAdapter | None = None,
         capabilities: PlatformCapabilities | None = None,
         config_store: ConfigStore | None = None,
+        vpn_manager: VeilVpnManager | None = None,
         enable_os_hooks: bool = True,
         auto_refresh_on_init: bool = True,
     ) -> None:
@@ -195,6 +200,9 @@ class VeilMainWindow(QWidget):
 
         self.detector = ExitIPDetector(provider_order=self.config.provider_order)
         self.cdp_engine = CDPEngine(align_locale=self.config.align_cdp_locale)
+        self.vpn_manager: VeilVpnManager = (
+            vpn_manager if vpn_manager is not None else VeilVpnManager(backend=self.backend)
+        )
         self.worker: LookupWorker | None = None
         self.cdp_worker: CDPSyncWorker | None = None
         self.last_info: ExitInfo | None = None
@@ -232,6 +240,17 @@ class VeilMainWindow(QWidget):
         self.poll_timer.setInterval(120_000)
         self.poll_timer.timeout.connect(lambda: self.refresh_exit(force=False))
         self.poll_timer.start()
+
+        self.vpn_stats_timer = QTimer(self)
+        self.vpn_stats_timer.setInterval(2000)
+        self.vpn_stats_timer.timeout.connect(self._refresh_vpn_ui_status)
+        self.vpn_stats_timer.start()
+
+        self.vpn_panel.populate_locations(
+            self.vpn_manager.list_locations(refresh=False, probe_rtt=False),
+            selected_code=self.config.vpn_location,
+        )
+        self._refresh_vpn_ui_status()
 
         if auto_refresh_on_init:
             self._sync_ui_from_system_state_async()
@@ -273,6 +292,17 @@ class VeilMainWindow(QWidget):
 
         self.tabs = QTabWidget(self)
         self.tabs.addTab(self._build_overview_tab(), "Overview")
+        self.vpn_panel = VpnControlPanel(self)
+        self.vpn_panel.connect_requested.connect(self._on_vpn_connect)
+        self.vpn_panel.disconnect_requested.connect(self._on_vpn_disconnect)
+        self.vpn_panel.probe_speeds_requested.connect(self._on_vpn_probe_speeds)
+        self.vpn_panel.signin_firefox_requested.connect(self._on_vpn_signin_firefox)
+        self.vpn_panel.rescan_firefox_requested.connect(self._on_vpn_rescan_firefox)
+        self.vpn_panel.import_token_requested.connect(self._on_vpn_import_token)
+        self.vpn_panel.signout_requested.connect(self._on_vpn_signout)
+        self.vpn_panel.test_bridge_requested.connect(self._on_vpn_test_bridge)
+        self.vpn_panel.settings_changed.connect(self._save_user_config)
+        self.tabs.addTab(self.vpn_panel, "Built-in VPN")
         self.tabs.addTab(self._build_advanced_tab(), "Advanced")
         outer.addWidget(self.tabs, 1)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -290,6 +320,7 @@ class VeilMainWindow(QWidget):
         self.shield_banner = ShieldBanner(container)
         self.shield_banner.resume_clicked.connect(self._on_resume_pause)
         self.shield_banner.extend_pause_clicked.connect(lambda: self._on_extend_pause(300))
+        self.shield_banner.vpn_toggle_clicked.connect(self._on_vpn_quick_toggle)
         layout.addWidget(self.shield_banner)
 
         self.parity_row = ParityRow(container)
@@ -584,6 +615,8 @@ class VeilMainWindow(QWidget):
         self.tray_status_act.setEnabled(False)
         show_act = QAction("Open / Hide Veil", self)
         show_act.triggered.connect(self._toggle_visible)
+        self.tray_vpn_act = QAction("Connect Veil VPN", self)
+        self.tray_vpn_act.triggered.connect(self._on_vpn_quick_toggle)
         sync_tz_act = QAction("Sync Timezone Now", self)
         sync_tz_act.triggered.connect(lambda: self._handle_fix_action("sync_timezone"))
         chrome_act = QAction("Launch Shielded Chrome", self)
@@ -603,7 +636,15 @@ class VeilMainWindow(QWidget):
 
         self.tray_menu.addAction(self.tray_status_act)
         self.tray_menu.addSeparator()
-        for act in (show_act, sync_tz_act, chrome_act, ks_act, self.tray_pause_act, selftest_act):
+        for act in (
+            show_act,
+            self.tray_vpn_act,
+            sync_tz_act,
+            chrome_act,
+            ks_act,
+            self.tray_pause_act,
+            selftest_act,
+        ):
             self.tray_menu.addAction(act)
         self.tray_menu.addSeparator()
         for act in (restore_act, quit_act, quit_restore_act):
@@ -718,6 +759,19 @@ class VeilMainWindow(QWidget):
         self.custom_cidrs_input.setText(", ".join(self.config.custom_lan_cidrs))
         self.vpn_apps_input.setText(", ".join(self.config.vpn_app_paths))
         self.electron_apps_input.setText(", ".join(self.config.electron_apps))
+        self.vpn_panel.blockSignals(True)
+        mode_idx = self.vpn_panel.mode_combo.findData(self.config.vpn_tunnel_mode)
+        self.vpn_panel.mode_combo.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.vpn_panel.port_spin.setValue(self.config.vpn_proxy_port)
+        self._set_checked_quiet(self.vpn_panel.auto_ks_chk, self.config.vpn_auto_kill_switch)
+        self._set_checked_quiet(self.vpn_panel.masque_udp_chk, self.config.vpn_masque_udp)
+        self._set_checked_quiet(
+            self.vpn_panel.block_trackers_chk, self.config.vpn_block_trackers_in_tunnel
+        )
+        self._set_checked_quiet(self.vpn_panel.share_lan_chk, self.config.vpn_share_lan)
+        self.vpn_panel.bridge_input.setText(self.config.vpn_bridge_url)
+        self.vpn_panel.bypass_input.setText(", ".join(self.config.vpn_bypass_domains))
+        self.vpn_panel.blockSignals(False)
         self._update_preset_indicators(self.detect_preset_state())
 
     def _update_preset_indicators(self, preset: str) -> None:
@@ -802,6 +856,19 @@ class VeilMainWindow(QWidget):
         self.config.align_cdp_locale = self.locale_align_chk.isChecked()
         self.config.electron_apps = [
             x.strip() for x in self.electron_apps_input.text().split(",") if x.strip()
+        ]
+        self.config.vpn_tunnel_mode = self.vpn_panel.selected_mode()
+        self.config.vpn_location = self.vpn_panel.selected_location_code()
+        self.config.vpn_proxy_port = int(self.vpn_panel.port_spin.value())
+        self.config.vpn_auto_kill_switch = self.vpn_panel.auto_ks_chk.isChecked()
+        self.config.vpn_masque_udp = self.vpn_panel.masque_udp_chk.isChecked()
+        self.config.vpn_block_trackers_in_tunnel = self.vpn_panel.block_trackers_chk.isChecked()
+        self.config.vpn_share_lan = self.vpn_panel.share_lan_chk.isChecked()
+        self.config.vpn_bridge_url = self.vpn_panel.bridge_input.text().strip()
+        self.config.vpn_bypass_domains = [
+            x.strip().lower().lstrip("*.")
+            for x in self.vpn_panel.bypass_input.text().split(",")
+            if x.strip()
         ]
         raw_cidrs = [x.strip() for x in self.custom_cidrs_input.text().split(",") if x.strip()]
         raw_apps = [x.strip() for x in self.vpn_apps_input.text().split(",") if x.strip()]
@@ -1769,6 +1836,179 @@ class VeilMainWindow(QWidget):
 
         self._run_bg_op(_op, _done)
 
+    def _refresh_vpn_ui_status(self) -> None:
+        st = self.vpn_manager.status()
+        self.vpn_panel.update_status(st)
+        self.shield_banner.set_vpn_button_state(st.state, st.location_code)
+        if st.state == "connected":
+            self.tray_vpn_act.setText(f"Disconnect Veil VPN ({st.location_code})")
+        elif st.state == "connecting":
+            self.tray_vpn_act.setText("Connecting Veil VPN...")
+        else:
+            self.tray_vpn_act.setText("Connect Veil VPN")
+
+    def _on_vpn_quick_toggle(self) -> None:
+        st = self.vpn_manager.status()
+        if st.state in ("connected", "connecting", "reconnecting"):
+            self._on_vpn_disconnect()
+        else:
+            self._on_vpn_connect()
+
+    def _on_vpn_connect(self) -> None:
+        self._save_user_config()
+        loc_code = self.vpn_panel.selected_location_code()
+        mode = self.vpn_panel.selected_mode()
+        self.shield_banner.set_vpn_button_state("connecting")
+        self.vpn_panel.update_status(
+            VpnRuntimeStatus(
+                state="connecting",
+                mode="proxy_only" if mode == "proxy_only" else "whole_system",
+                location_code=loc_code,
+                account_label=self.vpn_manager.status().account_label,
+                authenticated=self.vpn_manager.status().authenticated,
+            )
+        )
+
+        def _op() -> VpnRuntimeStatus:
+            return self.vpn_manager.connect(
+                location_code=loc_code,
+                mode="proxy_only" if mode == "proxy_only" else "whole_system",
+                proxy_port=self.config.vpn_proxy_port,
+                share_lan=self.config.vpn_share_lan,
+                bridge_url=self.config.vpn_bridge_url,
+                block_trackers=self.config.vpn_block_trackers_in_tunnel,
+                bypass_domains=list(self.config.vpn_bypass_domains),
+                enable_masque_udp=self.config.vpn_masque_udp,
+                block_webrtc_udp=self.fw_chk.isChecked(),
+                enable_kill_switch=self.config.vpn_auto_kill_switch,
+                lan_exclusion=self.config.lan_exclusion,
+                lan_mdns_allow=self.config.lan_mdns_allow,
+                custom_lan_cidrs=list(self.config.custom_lan_cidrs),
+            )
+
+        def _done(res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.error_banner.show_error(
+                    f"Built-in VPN connect failed: {err}", show_retry=False
+                )
+                self.activity_log.append_event("WARN", f"Built-in VPN connect failed: {err}")
+                self._refresh_vpn_ui_status()
+                return
+            st = res if isinstance(res, VpnRuntimeStatus) else self.vpn_manager.status()
+            self._refresh_vpn_ui_status()
+            if st.state == "connected":
+                self.activity_log.append_event(
+                    "INFO",
+                    f"Built-in VPN connected: {st.location_name} ({st.exit_ip}) via {st.mode}.",
+                )
+                self._sync_ui_from_system_state_async()
+                self.refresh_exit(force=True)
+            elif st.error:
+                self.error_banner.show_error(st.error, show_retry=False)
+                self.activity_log.append_event("WARN", f"Built-in VPN error: {st.error}")
+
+        self._run_bg_op(_op, _done)
+
+    def _on_vpn_disconnect(self) -> None:
+        def _op() -> VpnRuntimeStatus:
+            return self.vpn_manager.disconnect(keep_kill_switch=False)
+
+        def _done(_res: Any, err: Exception | None) -> None:
+            if err is not None:
+                self.error_banner.show_error(f"VPN disconnect warning: {err}", show_retry=False)
+            self._refresh_vpn_ui_status()
+            self.activity_log.append_event("INFO", "Built-in Veil VPN disconnected.")
+            self._sync_ui_from_system_state_async()
+            self.refresh_exit(force=True)
+
+        self._run_bg_op(_op, _done)
+
+    def _on_vpn_probe_speeds(self) -> None:
+        self.vpn_panel.probe_btn.setEnabled(False)
+        self.vpn_panel.probe_btn.setText("Testing...")
+
+        def _op() -> list[Any]:
+            return self.vpn_manager.list_locations(refresh=True, probe_rtt=True)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.vpn_panel.probe_btn.setEnabled(True)
+            self.vpn_panel.probe_btn.setText("Test Speeds")
+            if err is not None:
+                self.error_banner.show_error(
+                    f"Location speed check failed: {err}", show_retry=False
+                )
+                return
+            if isinstance(res, list):
+                self.vpn_panel.populate_locations(res)
+                self.activity_log.append_event("INFO", f"Probed {len(res)} Firefox VPN locations.")
+
+        self._run_bg_op(_op, _done)
+
+    def _on_vpn_signin_firefox(self) -> None:
+        self.vpn_panel.signin_btn.setEnabled(False)
+        self.vpn_panel.signin_btn.setText("Waiting for Sign-in...")
+
+        def _op() -> Any:
+            return self.vpn_manager.sign_in_via_firefox(timeout_s=300.0)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.vpn_panel.signin_btn.setEnabled(True)
+            self.vpn_panel.signin_btn.setText("Sign in with Mozilla")
+            if err is not None:
+                self.error_banner.show_error(f"Mozilla sign-in failed: {err}", show_retry=False)
+                return
+            self._refresh_vpn_ui_status()
+            if res is not None:
+                self.activity_log.append_event(
+                    "INFO", f"Signed in to Mozilla: {res.display_label()}."
+                )
+
+        self._run_bg_op(_op, _done)
+
+    def _on_vpn_rescan_firefox(self) -> None:
+        acct = self.vpn_manager.rescan_firefox_account()
+        self._refresh_vpn_ui_status()
+        if acct is not None:
+            self.activity_log.append_event(
+                "INFO", f"Detected Firefox login: {acct.display_label()}."
+            )
+        else:
+            self.error_banner.show_error(
+                "No Firefox profile found. Click 'Sign in with Mozilla' or paste a token.",
+                show_retry=False,
+            )
+
+    def _on_vpn_import_token(self, token: str) -> None:
+        try:
+            acct = self.vpn_manager.import_credentials(token)
+            self._refresh_vpn_ui_status()
+            self.activity_log.append_event(
+                "INFO", f"Imported Mozilla VPN credentials ({acct.display_label()})."
+            )
+        except ValueError as exc:
+            self.error_banner.show_error(str(exc), show_retry=False)
+
+    def _on_vpn_signout(self) -> None:
+        self.vpn_manager.sign_out()
+        self._refresh_vpn_ui_status()
+        self.activity_log.append_event("INFO", "Signed out of Mozilla VPN account.")
+
+    def _on_vpn_test_bridge(self, url: str) -> None:
+        self.vpn_panel.test_bridge_btn.setEnabled(False)
+
+        def _op() -> tuple[bool, str]:
+            return test_bridge_url(url)
+
+        def _done(res: Any, err: Exception | None) -> None:
+            self.vpn_panel.test_bridge_btn.setEnabled(True)
+            if err is not None:
+                self.vpn_panel.set_bridge_feedback(False, str(err))
+                return
+            if isinstance(res, tuple) and len(res) == 2:
+                self.vpn_panel.set_bridge_feedback(bool(res[0]), str(res[1]))
+
+        self._run_bg_op(_op, _done)
+
     def _toggle_visible(self) -> None:
         if self.isVisible() and not self.isMinimized():
             self.hide()
@@ -1785,9 +2025,14 @@ class VeilMainWindow(QWidget):
         self._shutting_down = True
         self.poll_timer.stop()
         self.pause_tick_timer.stop()
+        self.vpn_stats_timer.stop()
         if self._tray_retry_timer is not None:
             self._tray_retry_timer.stop()
         self.net_monitor.stop()
+        try:
+            self.vpn_manager.shutdown()
+        except Exception as exc:
+            logger.debug("VPN manager shutdown warning: %s", exc)
         if self.worker and self.worker.isRunning():
             self.worker.wait(2000)
         if self.cdp_worker and self.cdp_worker.isRunning():

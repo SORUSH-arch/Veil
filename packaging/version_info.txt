@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(2, 2, 0, 0),
+    prodvers=(2, 2, 0, 0),
     mask=0x3F,
     flags=0x0,
     OS=0x40004,
@@ -17,13 +17,13 @@ VSVersionInfo(
           '040904B0',
           [
             StringStruct('CompanyName', 'Veil Project'),
-            StringStruct('FileDescription', 'Veil — System Privacy Shield'),
-            StringStruct('FileVersion', '2.0.0.0'),
+            StringStruct('FileDescription', 'Veil — Built-in VPN & System Privacy Shield'),
+            StringStruct('FileVersion', '2.2.0.0'),
             StringStruct('InternalName', 'Veil'),
             StringStruct('LegalCopyright', 'Veil Project'),
             StringStruct('OriginalFilename', 'VeilTray.exe'),
             StringStruct('ProductName', 'Veil'),
-            StringStruct('ProductVersion', '2.0.0'),
+            StringStruct('ProductVersion', '2.2.0'),
           ],
         )
       ]

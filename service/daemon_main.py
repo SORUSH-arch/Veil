@@ -67,6 +67,11 @@ def run_posix_emergency_restore(backend: Any) -> int:
 def run_posix_firewall_cleanup(backend: Any) -> int:
     """Remove only Veil-managed firewall rules after a crash (preserves persistent policies)."""
     errors: list[str] = []
+    if hasattr(backend, "tunnel"):
+        try:
+            backend.tunnel.cleanup_stale_tunnel()
+        except Exception as exc:
+            errors.append(f"vpn_tunnel: {exc}")
     for label, fn in (
         ("kill_switch", backend.firewall.disable_kill_switch),
         ("ipv6_guard", backend.firewall.disable_ipv6_guard),

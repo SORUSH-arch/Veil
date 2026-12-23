@@ -25,3 +25,12 @@
 -keepclasseswithmembers class dev.veil.android.platform.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+# Preserve JNI entrypoints for MIT hev-socks5-tunnel native library and VPN serializers.
+-keep class hev.htproxy.** { *; }
+-keep,includedescriptorclasses class dev.veil.android.vpn.**$$serializer { *; }
+-keepclassmembers class dev.veil.android.vpn.** {
+    *** Companion;
+}
+-keepclasseswithmembers class dev.veil.android.vpn.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

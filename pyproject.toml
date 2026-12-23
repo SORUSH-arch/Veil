@@ -1,11 +1,12 @@
 [project]
 name = "veil"
-version = "2.0.0"
-description = "Veil — Cross-Platform System Privacy Shield"
+version = "2.2.0"
+description = "Veil — Cross-Platform System Privacy Shield & Built-in VPN"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",
     "httpx>=0.28,<1",
+    "h2>=4.1,<5",
     "socksio>=1.0,<2",
     "websockets>=14,<17",
     "tzdata>=2025.1",

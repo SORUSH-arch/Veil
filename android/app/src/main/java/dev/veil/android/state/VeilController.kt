@@ -37,6 +37,13 @@ import dev.veil.android.platform.StateSnapshotStore
 import dev.veil.android.service.VeilDnsVpnService
 import dev.veil.android.service.VeilMonitorService
 import dev.veil.android.service.VeilQuickSettingsTile
+import dev.veil.android.vpn.BridgeWebSocketTunnel
+import dev.veil.android.vpn.GuardianClient
+import dev.veil.android.vpn.MozillaAccount
+import dev.veil.android.vpn.VeilVpnEngine
+import dev.veil.android.vpn.VpnConnectionState
+import dev.veil.android.vpn.VpnLocation
+import dev.veil.android.vpn.VpnRuntimeStatus
 import dev.veil.android.widget.VeilShieldWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +88,9 @@ data class VeilUiState(
     val activeVpnInterface: String? = null,
     val thirdPartyVpnActive: Boolean = false,
     val localDnsVpnActive: Boolean = false,
+    val builtInVpnActive: Boolean = false,
+    val vpnStatus: VpnRuntimeStatus = VpnRuntimeStatus(),
+    val vpnLocations: List<VpnLocation> = GuardianClient.FALLBACK_LOCATIONS,
     val localDnsBlockedCount: Long = 0L,
     val localDnsLastBlocked: String = "",
     val rootHostsActive: Boolean = false,
@@ -110,6 +120,13 @@ class VeilController(private val appContext: Context) {
     private val enforcer = AndroidEnforcer(appContext, privilegeController, snapshotStore)
     val logStore = ActivityLogStore()
     private val detector = ExitIpDetector()
+    val vpnEngine = VeilVpnEngine(
+        context = appContext,
+        blocklistManager = blocklistManager,
+        onDnsQueryLogged = { domain, blocked, upstream ->
+            VeilDnsVpnService.recordExternalQuery(domain, blocked, upstream)
+        }
+    )
 
     private val _uiState = MutableStateFlow(VeilUiState())
     val uiState: StateFlow<VeilUiState> = _uiState.asStateFlow()
@@ -117,6 +134,7 @@ class VeilController(private val appContext: Context) {
     private var networkMonitor: NetworkEventMonitor? = null
     private var debounceRefreshJob: Job? = null
     private var pauseTimerJob: Job? = null
+    private var vpnStatsJob: Job? = null
     private var pausedLayersSnapshot: PausedLayers? = null
     private var monitoringStarted = false
 
@@ -157,6 +175,26 @@ class VeilController(private val appContext: Context) {
             }
         }
         scope.launch {
+            VeilDnsVpnService.isFullVpnRunning.collectLatest { running ->
+                _uiState.update { it.copy(builtInVpnActive = running) }
+                if (!running && vpnEngine.status.value.state == VpnConnectionState.CONNECTED) {
+                    vpnEngine.stopProxy()
+                }
+                recomputeDerivedState()
+            }
+        }
+        scope.launch {
+            vpnEngine.status.collectLatest { st ->
+                _uiState.update { it.copy(vpnStatus = st) }
+                recomputeDerivedState()
+            }
+        }
+        scope.launch {
+            vpnEngine.locations.collectLatest { locs ->
+                _uiState.update { it.copy(vpnLocations = locs) }
+            }
+        }
+        scope.launch {
             VeilDnsVpnService.blockedCount.collectLatest { count ->
                 _uiState.update { it.copy(localDnsBlockedCount = count) }
             }
@@ -182,6 +220,7 @@ class VeilController(private val appContext: Context) {
         networkMonitor = NetworkEventMonitor(
             context = appContext,
             isVeilOwnVpnRunning = { VeilDnsVpnService.isRunning.value },
+            isVeilFullVpnRunning = { VeilDnsVpnService.isFullVpnRunning.value },
             onNetworkChanged = { reason, snap ->
                 scope.launch {
                     val wasVpn = prevThirdPartyVpnActive
@@ -310,7 +349,13 @@ class VeilController(private val appContext: Context) {
         scope.launch {
             _uiState.update { it.copy(isRefreshingExit = true) }
             val cfg = _uiState.value.config
-            val proxy = if (cfg.useLookupProxy) cfg.proxyUrl.takeIf(String::isNotBlank) else null
+            val vpnSt = _uiState.value.vpnStatus
+            val proxy = when {
+                vpnSt.state == VpnConnectionState.CONNECTED && vpnSt.proxyPort in 1..65535 ->
+                    "http://127.0.0.1:${vpnSt.proxyPort}"
+                cfg.useLookupProxy -> cfg.proxyUrl.takeIf(String::isNotBlank)
+                else -> null
+            }
             val netSnap = networkMonitor?.snapshot()
             if (netSnap != null) applyNetworkSnapshot(netSnap)
             val netKey = netSnap?.networkKey ?: "default"
@@ -822,6 +867,158 @@ class VeilController(private val appContext: Context) {
         logStore.info("DNS-VPN", "Stopped Veil Local DNS Shield")
     }
 
+    fun startBuiltInVpn() {
+        val cfg = _uiState.value.config
+        scope.launch {
+            _uiState.update { it.copy(errorMessage = null, infoBanner = null) }
+            try {
+                logStore.info("VPN", "Starting Veil Built-in VPN (location=${cfg.vpnLocation})...")
+                val port = vpnEngine.startVerifiedProxy(
+                    locationCode = cfg.vpnLocation,
+                    bridgeUrl = cfg.vpnBridgeUrl,
+                    blockTrackers = cfg.vpnBlockTrackers,
+                    bypassDomains = cfg.vpnBypassDomains
+                )
+                val st = vpnEngine.status.value
+                val intent = Intent(appContext, VeilDnsVpnService::class.java).apply {
+                    action = VeilDnsVpnService.ACTION_START_FULL_VPN
+                    putExtra(VeilDnsVpnService.EXTRA_SOCKS_PORT, port)
+                    putExtra(VeilDnsVpnService.EXTRA_LOCATION_LABEL, st.locationName)
+                    putStringArrayListExtra(VeilDnsVpnService.EXTRA_BYPASS_APPS, ArrayList(cfg.localDnsBypassApps))
+                }
+                ContextCompat.startForegroundService(appContext, intent)
+                saveConfig(cfg.copy(enableLocalDnsVpn = false))
+                startVpnStatsLoop()
+                logStore.info(
+                    "VPN",
+                    "Veil Built-in VPN connected via ${st.locationName} (${st.exitIp}, ${st.rttMs ?: 0}ms)"
+                )
+                _uiState.update {
+                    it.copy(
+                        infoBanner = "Connected to ${st.locationName} (${st.exitIp}) — Zero-Leak TUN + Tracker Shield active."
+                    )
+                }
+                delay(700L)
+                refreshExit(force = true)
+            } catch (t: Throwable) {
+                logStore.error("VPN", "Built-in VPN connect failed: ${t.message}")
+                _uiState.update { it.copy(errorMessage = t.message ?: "Unable to connect Veil VPN") }
+            }
+        }
+    }
+
+    fun stopBuiltInVpn() {
+        vpnStatsJob?.cancel()
+        vpnStatsJob = null
+        val intent = Intent(appContext, VeilDnsVpnService::class.java).apply {
+            action = VeilDnsVpnService.ACTION_STOP_FULL_VPN
+        }
+        runCatching { appContext.startService(intent) }
+        vpnEngine.stopProxy()
+        logStore.info("VPN", "Disconnected Veil Built-in VPN")
+        _uiState.update { it.copy(infoBanner = "Veil Built-in VPN disconnected.") }
+        recomputeDerivedState()
+    }
+
+    private fun startVpnStatsLoop() {
+        vpnStatsJob?.cancel()
+        vpnStatsJob = scope.launch {
+            while (vpnEngine.status.value.state == VpnConnectionState.CONNECTED) {
+                vpnEngine.refreshLiveCounters()
+                delay(1_500L)
+            }
+        }
+    }
+
+    fun selectVpnLocation(code: String) {
+        updateConfig { it.copy(vpnLocation = code) }
+        logStore.info("VPN", "Selected VPN exit location: $code")
+    }
+
+    fun probeVpnLocations() {
+        scope.launch {
+            _uiState.update { it.copy(infoBanner = "Testing latency to Veil VPN locations...") }
+            val result = runCatching { vpnEngine.refreshAndProbeLocations() }
+            result.onSuccess { locs ->
+                val okCount = locs.count { it.reachable == true }
+                logStore.info("VPN", "Probed ${locs.size} VPN locations ($okCount reachable)")
+                _uiState.update {
+                    it.copy(infoBanner = "Speed test complete: $okCount/${locs.size} locations reachable.")
+                }
+            }.onFailure { err ->
+                logStore.error("VPN", "Location speed test failed: ${err.message}")
+                _uiState.update { it.copy(errorMessage = "Speed test failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun onMozillaSignedIn(account: MozillaAccount) {
+        vpnEngine.setSignedInAccount(account)
+        logStore.info("VPN", "Signed in to Mozilla account (${account.displayLabel()})")
+        _uiState.update {
+            it.copy(
+                errorMessage = null,
+                infoBanner = "Signed in as ${account.displayLabel()} — ready to connect Veil VPN."
+            )
+        }
+    }
+
+    fun importMozillaToken(rawToken: String) {
+        runCatching { vpnEngine.importToken(rawToken) }
+            .onSuccess { acct ->
+                logStore.info("VPN", "Imported Mozilla VPN token (${acct.displayLabel()})")
+                _uiState.update { it.copy(errorMessage = null, infoBanner = "Mozilla token saved.") }
+            }
+            .onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "Invalid Mozilla token") }
+            }
+    }
+
+    fun signOutMozilla() {
+        if (_uiState.value.builtInVpnActive) {
+            stopBuiltInVpn()
+        }
+        vpnEngine.signOut()
+        logStore.info("VPN", "Signed out of Mozilla account")
+        _uiState.update { it.copy(infoBanner = "Signed out of Mozilla account.") }
+    }
+
+    fun saveVpnBridgeUrl(url: String) {
+        updateConfig { it.copy(vpnBridgeUrl = url) }
+        if (url.isBlank()) {
+            _uiState.update { it.copy(infoBanner = "Cloudflare Bridge cleared (direct mode).") }
+        } else {
+            _uiState.update { it.copy(infoBanner = "Cloudflare Bridge URL saved.") }
+        }
+    }
+
+    fun testVpnBridge(raw: String) {
+        if (raw.startsWith("copied:")) {
+            val key = raw.removePrefix("copied:")
+            _uiState.update {
+                it.copy(
+                    infoBanner = "Cloudflare Worker JS copied! Deploy on workers.dev, then enter https://<your-worker>.workers.dev/$key"
+                )
+            }
+            return
+        }
+        val parsed = BridgeWebSocketTunnel.parseBridgeUrl(raw)
+        if (parsed == null) {
+            _uiState.update { it.copy(errorMessage = "Invalid Bridge URL. Expected https://<worker>.workers.dev/<key>") }
+            return
+        }
+        scope.launch {
+            val (ok, msg) = withContext(Dispatchers.IO) { BridgeWebSocketTunnel.testBridge(parsed) }
+            if (ok) {
+                logStore.info("VPN", "Cloudflare Bridge check: $msg")
+                _uiState.update { it.copy(errorMessage = null, infoBanner = "Bridge check: $msg") }
+            } else {
+                logStore.warn("VPN", "Cloudflare Bridge failed: $msg")
+                _uiState.update { it.copy(errorMessage = "Bridge test failed: $msg") }
+            }
+        }
+    }
+
     fun pauseProtection(durationSec: Int) {
         val cur = _uiState.value
         if (pausedLayersSnapshot == null) {
@@ -910,6 +1107,9 @@ class VeilController(private val appContext: Context) {
         pausedLayersSnapshot = null
         scope.launch {
             _uiState.update { it.copy(isBusyAction = true) }
+            if (_uiState.value.builtInVpnActive) {
+                stopBuiltInVpn()
+            }
             if (_uiState.value.localDnsVpnActive) {
                 stopLocalDnsVpn()
             }
@@ -1065,9 +1265,9 @@ class VeilController(private val appContext: Context) {
                         "Leak Self-Test flagged an issue — review Diagnostics tab."
                     }
                 )
-                cur.thirdPartyVpnActive || cur.localDnsVpnActive || cur.rootKillSwitchActive || cur.rootHostsActive -> Triple(
+                cur.builtInVpnActive || cur.thirdPartyVpnActive || cur.localDnsVpnActive || cur.rootKillSwitchActive || cur.rootHostsActive -> Triple(
                     ShieldState.PROTECTED,
-                    "Protected",
+                    if (cur.builtInVpnActive) "Protected • Veil VPN" else "Protected",
                     "${cur.exitInfo.countryCode} • ${cur.exitInfo.ip} • Timezone aligned (${cur.activeOsTz})"
                 )
                 else -> Triple(
@@ -1098,6 +1298,12 @@ class VeilController(private val appContext: Context) {
         }
 
         val vpnPill = when {
+            cur.builtInVpnActive -> LayerPill(
+                "vpn",
+                "Veil VPN",
+                LayerHealthState.ACTIVE,
+                "${cur.vpnStatus.locationName.ifBlank { "Connected" }} (${cur.vpnStatus.exitIp.ifBlank { "TUN" }})"
+            )
             cur.rootKillSwitchActive -> LayerPill("vpn", "Kill Switch", LayerHealthState.ACTIVE, "VEIL_KS ON (UID safe)")
             cur.thirdPartyVpnActive && cur.privacyHygiene?.alwaysOnVpnLockdown == true ->
                 LayerPill("vpn", "VPN Lockdown", LayerHealthState.ACTIVE, "Always-On + Lockdown", "open_vpn_settings")
@@ -1106,6 +1312,8 @@ class VeilController(private val appContext: Context) {
         }
 
         val dnsPill = when {
+            cur.builtInVpnActive ->
+                LayerPill("dns", "In-Tunnel DNS", LayerHealthState.ACTIVE, "DoH + sinkhole (${cur.localDnsBlockedCount} blocked)")
             cur.capabilities.privateDnsMode == "hostname" ->
                 LayerPill("dns", "Private DNS", LayerHealthState.ACTIVE, cur.capabilities.privateDnsSpecifier, "configure_private_dns")
             cur.localDnsVpnActive ->
@@ -1117,6 +1325,8 @@ class VeilController(private val appContext: Context) {
         }
 
         val trackersPill = when {
+            cur.builtInVpnActive && cur.config.vpnBlockTrackers ->
+                LayerPill("trackers", "Trackers", LayerHealthState.ACTIVE, "VPN Shield (${cur.blocklistRuleCount} rules)")
             cur.rootHostsActive -> LayerPill("trackers", "Trackers", LayerHealthState.ACTIVE, "Root /etc/hosts ON")
             cur.localDnsVpnActive -> LayerPill("trackers", "Trackers", LayerHealthState.ACTIVE, "DNS Shield (${cur.blocklistRuleCount} rules)")
             cur.config.browserBlockTrackers -> LayerPill("trackers", "Trackers", LayerHealthState.READ_ONLY, "Browser (${cur.blocklistRuleCount} rules)")

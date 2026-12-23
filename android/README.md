@@ -1,11 +1,12 @@
-# Veil for Android (`v2.1.0`)
+# Veil for Android (`v2.2.0`)
 
-Native Kotlin + Jetpack Compose + Material 3 port of **Veil — System Privacy Shield**, engineered for maximum privacy coverage across **Standard (non-root)**, **Shizuku (zero-root ADB)**, and **Root (`su` / Magisk / KernelSU)** Android devices.
+Native Kotlin + Jetpack Compose + Material 3 all-in-one **Built-in Free VPN + System Privacy Shield**, engineered for maximum privacy coverage across **Standard (non-root)**, **Shizuku (zero-root ADB)**, and **Root (`su` / Magisk / KernelSU)** Android devices.
 
 ## Capabilities by Privilege Tier
 
 | Capability | Standard (Non-Root) | Shizuku (Zero-Root ADB) | Root (`su` / Magisk) |
 | --- | :---: | :---: | :---: |
+| **Built-in Free VPN (50 GB/mo Firefox IP Protection / Fastly)**: Native Kotlin FxA + Guardian + HTTP/2 MASQUE UDP + Cloudflare Worker Bridge + `hev-socks5-tunnel` full IPv4/IPv6 TUN + in-tunnel DoH + unified tracker blocking in one VPN slot | **Yes** | **Yes** | **Yes** |
 | Event-driven Exit IP & ISP cascade (`geojs` → `ipwho` → `ipapi` → `ipinfo`) | Yes | Yes | Yes |
 | Live VPN TZ vs Android OS TZ parity + **real-time leak alert notifications** (VPN drop, country switch, TZ drift) | Yes | Yes | Yes |
 | **6-Point Leak Self-Test** (TZ parity, `bash.ws` DNS reflector, IPv6 egress, **active STUN/WebRTC UDP probe**, **Android privacy hygiene audit**, local integrity) | Yes | Yes | Yes |
@@ -32,5 +33,5 @@ cd android
 Install the signed APK via ADB:
 
 ```bash
-adb install -r dist/android/Veil-Android-v2.1.0.apk
+adb install -r dist/android/Veil-Android-v2.2.0.apk
 ```

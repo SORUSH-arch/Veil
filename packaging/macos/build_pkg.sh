@@ -5,7 +5,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DIST_DIR="${1:-$REPO_ROOT/dist}"
 OUT_DIR="${2:-$REPO_ROOT/dist/macos}"
-VERSION="${VEIL_VERSION:-2.0.0}"
+VERSION="${VEIL_VERSION:-2.2.0}"
 
 APP_BUNDLE="$DIST_DIR/Veil.app"
 DAEMON_DIR="$DIST_DIR/veil-daemon"
@@ -41,8 +41,8 @@ STAGED_DAEMON="$STAGED_DAEMON_DIR/veil-daemon"
 sign_inside_out() {
     identity="$1"
     extra_flags="$2"
-    # 1. Sign all nested Mach-O libraries/extensions inside Veil.app and veil-daemon/_internal first.
-    find "$STAGED_APP" "$STAGED_DAEMON_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) | while IFS= read -r bin; do
+    # 1. Sign all nested Mach-O libraries/extensions and bundled tun2socks inside Veil.app and veil-daemon first.
+    find "$STAGED_APP" "$STAGED_DAEMON_DIR" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'tun2socks' \) | while IFS= read -r bin; do
         # shellcheck disable=SC2086
         codesign --force $extra_flags --sign "$identity" "$bin"
     done

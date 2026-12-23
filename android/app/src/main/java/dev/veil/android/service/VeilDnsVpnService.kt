@@ -15,6 +15,7 @@ import dev.veil.android.core.DnsQueryLogEntry
 import dev.veil.android.core.TrackerBlocklist
 import dev.veil.android.core.UpdateChecker
 import dev.veil.android.vpn.DnsPacketHandler
+import hev.htproxy.TProxyService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,6 +24,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
@@ -57,6 +59,10 @@ class VeilDnsVpnService : VpnService() {
     private var useDoh: Boolean = true
     private var dohUrl: String = DEFAULT_DOH_URL
     private var bypassApps: List<String> = emptyList()
+    private var fullVpnMode: Boolean = false
+    private var fullVpnSocksPort: Int = 0
+    private var fullVpnLocationLabel: String = "Veil Built-in VPN"
+    private var tproxyStarted: Boolean = false
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneOffset.UTC)
 
@@ -72,10 +78,27 @@ class VeilDnsVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP, ACTION_STOP_FULL_VPN -> {
                 stopVpn()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_START_FULL_VPN -> {
+                val port = intent.getIntExtra(EXTRA_SOCKS_PORT, 0)
+                if (port !in 1..65535) {
+                    stopVpn()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                fullVpnSocksPort = port
+                fullVpnLocationLabel = intent.getStringExtra(EXTRA_LOCATION_LABEL)
+                    ?.ifBlank { "Veil Built-in VPN" } ?: "Veil Built-in VPN"
+                bypassApps = intent.getStringArrayListExtra(EXTRA_BYPASS_APPS) ?: emptyList()
+                if (running.get()) {
+                    stopVpn()
+                }
+                startFullVpn()
+                return START_STICKY
             }
             else -> {
                 upstreamDnsIp = intent?.getStringExtra(EXTRA_UPSTREAM_DNS)?.ifBlank { "1.1.1.1" } ?: "1.1.1.1"
@@ -92,8 +115,87 @@ class VeilDnsVpnService : VpnService() {
         }
     }
 
+    private fun startFullVpn() {
+        if (running.getAndSet(true)) return
+        fullVpnMode = true
+        ensureNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification())
+
+        try {
+            val builder = Builder()
+                .setSession("Veil Built-in VPN")
+                .setMtu(8500)
+                .addAddress(FULL_VPN_IPV4, 32)
+                .addDnsServer(FULL_VPN_DNS_IPV4)
+                .addRoute("0.0.0.0", 0)
+                .setBlocking(false)
+
+            runCatching {
+                builder.addAddress(FULL_VPN_IPV6, 128)
+                builder.addRoute("::", 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            // Exclude Veil itself so FxA/Guardian/Fastly/Bridge upstream sockets bypass TUN cleanly.
+            runCatching { builder.addDisallowedApplication(packageName) }
+            for (pkg in bypassApps) {
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
+
+            val pfd = builder.establish()
+            if (pfd == null) {
+                running.set(false)
+                fullVpnMode = false
+                _isRunning.value = false
+                _isFullVpnRunning.value = false
+                stopSelf()
+                return
+            }
+
+            val configFile = File(cacheDir, "hev_tunnel.yml")
+            val yml = buildString {
+                appendLine("tunnel:")
+                appendLine("  mtu: 8500")
+                appendLine("  ipv4: $FULL_VPN_IPV4")
+                appendLine("  ipv6: '$FULL_VPN_IPV6'")
+                appendLine()
+                appendLine("socks5:")
+                appendLine("  port: $fullVpnSocksPort")
+                appendLine("  address: 127.0.0.1")
+                appendLine("  udp: 'udp'")
+                appendLine()
+                appendLine("mapdns:")
+                appendLine("  address: $FULL_VPN_DNS_IPV4")
+                appendLine("  port: 53")
+                appendLine("  network: 100.64.0.0")
+                appendLine("  netmask: 255.192.0.0")
+                appendLine("  cache-size: 10000")
+                appendLine()
+                appendLine("misc:")
+                appendLine("  task-stack-size: 81920")
+                appendLine("  connect-timeout: 5000")
+                appendLine("  read-write-timeout: 60000")
+                appendLine("  log-file: stderr")
+                appendLine("  log-level: warn")
+            }
+            configFile.writeText(yml, Charsets.UTF_8)
+
+            tunInterface = pfd
+            TProxyService.TProxyStartService(configFile.absolutePath, pfd.fd)
+            tproxyStarted = true
+            _isRunning.value = false
+            _isFullVpnRunning.value = true
+        } catch (_: Throwable) {
+            stopVpn()
+            stopSelf()
+        }
+    }
+
     private fun startVpn() {
         if (running.getAndSet(true)) return
+        fullVpnMode = false
         ensureNotificationChannel()
         startForeground(NOTIF_ID, buildNotification())
 
@@ -253,6 +355,12 @@ class VeilDnsVpnService : VpnService() {
     private fun stopVpn() {
         running.set(false)
         _isRunning.value = false
+        _isFullVpnRunning.value = false
+        if (tproxyStarted) {
+            tproxyStarted = false
+            runCatching { TProxyService.TProxyStopService() }
+        }
+        fullVpnMode = false
         runCatching { tunInterface?.close() }
         tunInterface = null
         readerThread?.interrupt()
@@ -286,9 +394,12 @@ class VeilDnsVpnService : VpnService() {
 
     private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_veil_shield)
-        .setContentTitle("Veil DNS Shield Active")
+        .setContentTitle(
+            if (fullVpnMode) "Veil Built-in VPN Active" else "Veil DNS Shield Active"
+        )
         .setContentText(
-            if (useDoh) "Encrypted DoH + IPv4/IPv6 tracker sinkhole"
+            if (fullVpnMode) "$fullVpnLocationLabel • Encrypted tunnel + Tracker Shield"
+            else if (useDoh) "Encrypted DoH + IPv4/IPv6 tracker sinkhole"
             else "IPv4/IPv6 tracker sinkhole via $upstreamDnsIp"
         )
         .setOngoing(true)
@@ -329,24 +440,35 @@ class VeilDnsVpnService : VpnService() {
     companion object {
         const val ACTION_START = "dev.veil.android.vpn.START"
         const val ACTION_STOP = "dev.veil.android.vpn.STOP"
+        const val ACTION_START_FULL_VPN = "dev.veil.android.vpn.START_FULL"
+        const val ACTION_STOP_FULL_VPN = "dev.veil.android.vpn.STOP_FULL"
         const val EXTRA_UPSTREAM_DNS = "upstream_dns"
         const val EXTRA_USE_DOH = "use_doh"
         const val EXTRA_DOH_URL = "doh_url"
         const val EXTRA_BYPASS_APPS = "bypass_apps"
+        const val EXTRA_SOCKS_PORT = "socks_port"
+        const val EXTRA_LOCATION_LABEL = "location_label"
         const val DEFAULT_DOH_URL = "https://1.1.1.1/dns-query"
 
         private const val TUN_CLIENT_IPV4 = "10.215.173.1"
         private const val TUN_DNS_IPV4 = "10.215.173.2"
         private const val TUN_CLIENT_IPV6 = "fd66:7665:696c::1"
         private const val TUN_DNS_IPV6 = "fd66:7665:696c::2"
+        private const val FULL_VPN_IPV4 = "198.18.0.1"
+        private const val FULL_VPN_DNS_IPV4 = "198.18.0.2"
+        private const val FULL_VPN_IPV6 = "fc00::1"
         private const val CHANNEL_ID = "veil_monitor_channel"
         private const val NOTIF_ID = 4202
 
         private val queryLogLock = Any()
         private val blockedCounter = AtomicLong(0L)
+        private val externalTimeFmt = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneOffset.UTC)
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isFullVpnRunning = MutableStateFlow(false)
+        val isFullVpnRunning: StateFlow<Boolean> = _isFullVpnRunning.asStateFlow()
 
         private val _blockedCount = MutableStateFlow(0L)
         val blockedCount: StateFlow<Long> = _blockedCount.asStateFlow()
@@ -356,6 +478,23 @@ class VeilDnsVpnService : VpnService() {
 
         private val _recentQueries = MutableStateFlow<List<DnsQueryLogEntry>>(emptyList())
         val recentQueries: StateFlow<List<DnsQueryLogEntry>> = _recentQueries.asStateFlow()
+
+        fun recordExternalQuery(domain: String, blocked: Boolean, upstream: String) {
+            if (blocked) {
+                _blockedCount.value = blockedCounter.incrementAndGet()
+                _lastBlockedDomain.value = domain
+            }
+            val entry = DnsQueryLogEntry(
+                timestampUtc = externalTimeFmt.format(Instant.now()) + "Z",
+                domain = domain,
+                queryType = "VPN",
+                blocked = blocked,
+                upstream = upstream
+            )
+            synchronized(queryLogLock) {
+                _recentQueries.value = (listOf(entry) + _recentQueries.value).take(100)
+            }
+        }
 
         fun clearQueryLog() {
             synchronized(queryLogLock) {

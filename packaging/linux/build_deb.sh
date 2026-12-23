@@ -6,7 +6,7 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DIST_BUNDLE="${1:-$REPO_ROOT/dist/VeilLinux}"
 OUT_DIR="${2:-$REPO_ROOT/dist/linux}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-VERSION="${VEIL_VERSION:-2.0.0}"
+VERSION="${VEIL_VERSION:-2.2.0}"
 
 if ! command -v dpkg-deb >/dev/null 2>&1; then
     echo "Error: dpkg-deb not found. Install dpkg on Debian/Ubuntu." >&2

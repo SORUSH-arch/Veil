@@ -130,10 +130,26 @@ class PlatformBackend(Protocol):
         lan_exclusion: bool = True,
         vpn_interface: str | int | None = None,
         vpn_app_paths: list[str] | None = None,
+        vpn_endpoints: list[str] | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: list[str] | None = None,
         mode: str = "tunnel",
     ) -> dict[str, Any]: ...
+    def start_vpn_tunnel(
+        self,
+        *,
+        proxy_host: str = "127.0.0.1",
+        proxy_port: int = 1080,
+        pinned_endpoints: list[str] | None = None,
+        tun_binary_path: str = "",
+        enable_kill_switch: bool = True,
+        lan_exclusion: bool = True,
+        lan_mdns_allow: bool = False,
+        custom_lan_cidrs: list[str] | None = None,
+        block_ipv6: bool = True,
+    ) -> dict[str, Any]: ...
+    def stop_vpn_tunnel(self, *, keep_kill_switch: bool = False) -> dict[str, Any]: ...
+    def get_vpn_tunnel_status(self) -> dict[str, Any]: ...
     def pause_network_layers(self, duration_sec: int) -> dict[str, Any]: ...
     def resume_network_layers(self) -> dict[str, Any]: ...
     def flush_dns(self) -> dict[str, Any]: ...

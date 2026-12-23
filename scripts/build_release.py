@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
 BUNDLE_DIR = DIST_DIR / "Veil"
+VPN_BIN_CACHE = ROOT / "build" / "vpn_bin"
 SPEC_FILE = ROOT / "Veil.spec"
 ISS_FILE = ROOT / "installer" / "Veil.iss"
 
@@ -50,7 +51,31 @@ def _find_iscc() -> Path | None:
 
 
 def main() -> int:
-    print(f"[build_release] Building Veil v2 from {SPEC_FILE} ...")
+    skip_vpn_bins = "--skip-vpn-bins" in sys.argv[1:]
+    if not skip_vpn_bins:
+        fetch_script = ROOT / "scripts" / "fetch_vpn_binaries.py"
+        if fetch_script.is_file():
+            print("[build_release] Fetching SHA-256 verified VPN binaries (tun2socks + wintun)...")
+            fetch_res = subprocess.run(  # noqa: S603
+                [
+                    sys.executable,
+                    str(fetch_script),
+                    "--target",
+                    "current",
+                    "--out",
+                    str(VPN_BIN_CACHE),
+                ],
+                cwd=str(ROOT),
+                check=False,
+            )
+            if fetch_res.returncode != 0:
+                print(
+                    f"[build_release] VPN binary fetch failed (exit {fetch_res.returncode})",
+                    file=sys.stderr,
+                )
+                return fetch_res.returncode
+
+    print(f"[build_release] Building Veil v2.2.0 from {SPEC_FILE} ...")
     cmd = [
         sys.executable,
         "-m",
@@ -72,6 +97,21 @@ def main() -> int:
         if not req.is_file():
             print(f"[build_release] Missing expected binary: {req}", file=sys.stderr)
             return 2
+
+    if not skip_vpn_bins and VPN_BIN_CACHE.is_dir():
+        bundle_bin = BUNDLE_DIR / "bin"
+        bundle_bin.mkdir(parents=True, exist_ok=True)
+        for name in ("tun2socks.exe", "wintun.dll"):
+            src = VPN_BIN_CACHE / name
+            if src.is_file():
+                shutil.copy2(src, bundle_bin / name)
+        for req_vpn in ("tun2socks.exe", "wintun.dll"):
+            if not (bundle_bin / req_vpn).is_file():
+                print(
+                    f"[build_release] Missing bundled VPN helper: {bundle_bin / req_vpn}",
+                    file=sys.stderr,
+                )
+                return 2
 
     all_files = sorted(p for p in BUNDLE_DIR.rglob("*") if p.is_file())
     found_bloat = [

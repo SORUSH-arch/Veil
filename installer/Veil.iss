@@ -2,7 +2,7 @@
 ; Build with: ISCC.exe installer\Veil.iss (after running scripts\build_release.py)
 
 #define MyAppName "Veil"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "Veil Project"
 #define MyAppTrayExe "VeilTray.exe"
 #define MyAppServiceExe "VeilService.exe"

@@ -42,19 +42,20 @@ class VeilQuickSettingsTile : TileService() {
             ShieldState.PARTIAL, ShieldState.PAUSED -> Tile.STATE_INACTIVE
             ShieldState.OFFLINE, ShieldState.UNPROTECTED -> Tile.STATE_INACTIVE
         }
-        tile.label = when (state.shieldState) {
-            ShieldState.PROTECTED -> "Veil: Protected"
-            ShieldState.PARTIAL -> "Veil: Partial"
-            ShieldState.PAUSED -> "Veil: Paused"
-            ShieldState.OFFLINE -> "Veil: Offline"
-            ShieldState.UNPROTECTED -> "Veil: Ready"
+        tile.label = when {
+            state.builtInVpnActive -> "Veil VPN: ON"
+            state.shieldState == ShieldState.PROTECTED -> "Veil: Protected"
+            state.shieldState == ShieldState.PARTIAL -> "Veil: Partial"
+            state.shieldState == ShieldState.PAUSED -> "Veil: Paused"
+            state.shieldState == ShieldState.OFFLINE -> "Veil: Offline"
+            else -> "Veil: Ready"
         }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             val cc = state.exitInfo?.countryCode?.takeIf(String::isNotBlank) ?: "--"
-            tile.subtitle = if (state.pausedRemainingSec > 0) {
-                "Paused (${state.pausedRemainingSec / 60}m)"
-            } else {
-                "$cc • ${state.exitInfo?.ip ?: "Detecting"}"
+            tile.subtitle = when {
+                state.pausedRemainingSec > 0 -> "Paused (${state.pausedRemainingSec / 60}m)"
+                state.builtInVpnActive -> "${state.vpnStatus.locationName.ifBlank { cc }} • ${state.vpnStatus.exitIp.ifBlank { state.exitInfo?.ip ?: "" }}"
+                else -> "$cc • ${state.exitInfo?.ip ?: "Detecting"}"
             }
         }
         tile.updateTile()

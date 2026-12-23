@@ -84,18 +84,39 @@ def _collapse_v6(nets: Sequence[ipaddress.IPv6Network]) -> list[str]:
     return [str(n) for n in ipaddress.collapse_addresses(nets)]
 
 
+def _split_validated_endpoints(
+    vpn_endpoints: Sequence[str] | None,
+) -> tuple[list[str], list[str]]:
+    v4: list[str] = []
+    v6: list[str] = []
+    seen: set[str] = set()
+    for raw in vpn_endpoints or ():
+        addr = ipaddress.ip_address(raw.strip())
+        key = str(addr)
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(addr, ipaddress.IPv4Address):
+            v4.append(key)
+        else:
+            v6.append(key)
+    return v4, v6
+
+
 def build_kill_switch_nft_script(
     *,
     vpn_interface: str,
     lan_exclusion: bool = True,
     lan_mdns_allow: bool = False,
     custom_lan_cidrs: Sequence[str] | None = None,
+    vpn_endpoints: Sequence[str] | None = None,
     use_owner_flag: bool = False,
     allow_fwmark_bypass: bool = True,
 ) -> str:
     """Generate an atomic, isolated `table inet veil_ks` nftables script."""
     safe_iface = validate_interface_name(vpn_interface)
     custom_v4, custom_v6 = _split_validated_cidrs(custom_lan_cidrs)
+    ep_v4, ep_v6 = _split_validated_endpoints(vpn_endpoints)
 
     lines: list[str] = [
         f"add table inet {TABLE_KILL_SWITCH}",
@@ -125,6 +146,10 @@ def build_kill_switch_nft_script(
         if lan_mdns_allow:
             lines.append("        ip daddr 224.0.0.251 udp dport 5353 accept")
             lines.append("        ip6 daddr ff02::fb udp dport 5353 accept")
+    if ep_v4:
+        lines.append(f"        ip daddr {{ {', '.join(ep_v4)} }} accept")
+    if ep_v6:
+        lines.append(f"        ip6 daddr {{ {', '.join(ep_v6)} }} accept")
     if allow_fwmark_bypass:
         # Allow fwmark-tagged outer VPN tunnel handshakes/rekeys (WireGuard/wg-quick/Tailscale).
         lines.append("        meta mark != 0 accept")
@@ -284,6 +309,7 @@ class LinuxNftablesEngine:
         vpn_interface: str | int | None = None,
         lan_mdns_allow: bool = False,
         custom_lan_cidrs: Sequence[str] | None = None,
+        vpn_endpoints: Sequence[str] | None = None,
         mode: str = "tunnel",
     ) -> dict[str, Any]:
         if mode != "tunnel":
@@ -333,6 +359,7 @@ class LinuxNftablesEngine:
             lan_exclusion=lan_exclusion,
             lan_mdns_allow=lan_mdns_allow,
             custom_lan_cidrs=custom_lan_cidrs,
+            vpn_endpoints=vpn_endpoints,
             use_owner_flag=True,
         )
         script_cli = build_kill_switch_nft_script(
@@ -340,6 +367,7 @@ class LinuxNftablesEngine:
             lan_exclusion=lan_exclusion,
             lan_mdns_allow=lan_mdns_allow,
             custom_lan_cidrs=custom_lan_cidrs,
+            vpn_endpoints=vpn_endpoints,
             use_owner_flag=False,
         )
         self.store.record_apply(
@@ -352,6 +380,7 @@ class LinuxNftablesEngine:
                     "vpn_interface": iface,
                     "lan_mdns_allow": lan_mdns_allow,
                     "custom_lan_cidrs": list(custom_lan_cidrs or ()),
+                    "vpn_endpoints": list(vpn_endpoints or ()),
                     "mode": mode,
                 }
             },

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.2.0)"
         required: true
-        default: "v2.0.0"
+        default: "v2.2.0"
 
 permissions:
   contents: read
@@ -74,7 +74,11 @@ jobs:
 
       - name: Build Linux bundle & .deb package
         run: |
+          uv run python scripts/fetch_vpn_binaries.py --target linux-amd64 --out build/vpn_bin
           uv run pyinstaller packaging/linux/VeilLinux.spec --noconfirm --clean
+          mkdir -p dist/VeilLinux/bin
+          cp -f build/vpn_bin/tun2socks dist/VeilLinux/bin/tun2socks
+          chmod 0755 dist/VeilLinux/bin/tun2socks
           ./dist/VeilLinux/veil-daemon --help
           ./dist/VeilLinux/veil-daemon --check-imports
           sh packaging/linux/build_deb.sh
@@ -104,7 +108,11 @@ jobs:
 
       - name: Build macOS .app, veil-daemon & .pkg installer
         run: |
+          uv run python scripts/fetch_vpn_binaries.py --target current --out build/vpn_bin
           uv run pyinstaller packaging/macos/VeilMac.spec --noconfirm --clean
+          mkdir -p dist/veil-daemon/bin
+          cp -f build/vpn_bin/tun2socks dist/veil-daemon/bin/tun2socks
+          chmod 0755 dist/veil-daemon/bin/tun2socks
           ./dist/veil-daemon/veil-daemon --help
           ./dist/veil-daemon/veil-daemon --check-imports
           sh packaging/macos/build_pkg.sh

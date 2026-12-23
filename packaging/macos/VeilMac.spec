@@ -72,7 +72,11 @@ DAEMON_EXCLUDES = COMMON_EXCLUDES + QT_EXCLUDES + [
     "httpx",
     "httpcore",
     "h11",
+    "h2",
+    "hpack",
+    "hyperframe",
     "socksio",
+    "core.vpn",
     "backends.macos.session",
     "backends.macos.net_events",
 ]
@@ -84,10 +88,18 @@ shared_datas = [
     (str(REPO_ROOT / "assets" / "check_mark.png"), "assets"),
     (str(REPO_ROOT / "assets" / "check_mark_dark.png"), "assets"),
 ]
+_vpn_bin_dir = REPO_ROOT / "build" / "vpn_bin"
+_daemon_extra_datas = []
+if (_vpn_bin_dir / "tun2socks").is_file():
+    shared_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
+    _daemon_extra_datas.append((str(_vpn_bin_dir / "tun2socks"), "bin"))
 shared_datas += collect_data_files("tzdata")
 
 tray_hiddenimports = (
-    ["socksio"] + collect_submodules("backends.macos") + collect_submodules("websockets")
+    ["socksio", "h2", "hpack", "hyperframe"]
+    + collect_submodules("backends.macos")
+    + collect_submodules("websockets")
+    + collect_submodules("core.vpn")
 )
 daemon_hiddenimports = [
     "backends.macos",
@@ -146,8 +158,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "Veil",
         "CFBundleDisplayName": "Veil",
-        "CFBundleVersion": "2.0.0",
-        "CFBundleShortVersionString": "2.0.0",
+        "CFBundleVersion": "2.2.0",
+        "CFBundleShortVersionString": "2.2.0",
         "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "NSAppleEventsUsageDescription": (
@@ -163,6 +175,7 @@ a_daemon = Analysis(
     binaries=[],
     datas=[
         (str(REPO_ROOT / "assets" / "windows_zones.json"), "assets"),
+        *_daemon_extra_datas,
         *collect_data_files("tzdata"),
     ],
     hiddenimports=daemon_hiddenimports,
