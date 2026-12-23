@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import ipaddress
 import json
 import socket
@@ -17,6 +18,26 @@ import httpx
 
 from core.paths import get_user_data_dir
 from core.vpn.models import FREE_LOCATION_CODES, ProxyPass, QuotaUsage, VpnLocation, VpnServer
+
+
+@functools.lru_cache(maxsize=8)
+def get_vpn_ssl_context(alpn: tuple[str, ...] = ("http/1.1",)) -> ssl.SSLContext:
+    """Return a cached verifying SSLContext backed by Mozilla's certifi CA bundle.
+
+    Fastly's *.m1.fastly-masque.net servers chain to GlobalSign GCC E46 OV TLS CA 2025,
+    whose root is present in certifi/Mozilla NSS even when Windows' local cert store has
+    not cached it yet.
+    """
+    cafile: str | None = None
+    with contextlib.suppress(ImportError):
+        import certifi
+
+        cafile = certifi.where()
+    ctx = ssl.create_default_context(cafile=cafile)
+    if alpn:
+        ctx.set_alpn_protocols(list(alpn))
+    return ctx
+
 
 GUARDIAN_HOST = "vpn.mozilla.org"
 GUARDIAN_BASE_URL = f"https://{GUARDIAN_HOST}"
@@ -36,43 +57,43 @@ FALLBACK_LOCATIONS: tuple[VpnLocation, ...] = (
     VpnLocation(
         code="REC",
         name="Nearest Hub (Anycast)",
-        servers=(VpnServer(hostname="global.ppm.mozilla.org", port=443, country_code="REC"),),
+        servers=(VpnServer(hostname="p.m1.fastly-masque.net", port=2499, country_code="REC"),),
         free=True,
     ),
     VpnLocation(
         code="US",
         name="United States",
-        servers=(VpnServer(hostname="us.ppm.mozilla.org", port=443, country_code="US"),),
+        servers=(VpnServer(hostname="us.m1.fastly-masque.net", port=2499, country_code="US"),),
         free=True,
     ),
     VpnLocation(
         code="DE",
         name="Germany",
-        servers=(VpnServer(hostname="de.ppm.mozilla.org", port=443, country_code="DE"),),
+        servers=(VpnServer(hostname="muc139.m1.fastly-masque.net", port=2499, country_code="DE"),),
         free=True,
     ),
     VpnLocation(
         code="JP",
         name="Japan",
-        servers=(VpnServer(hostname="jp.ppm.mozilla.org", port=443, country_code="JP"),),
+        servers=(VpnServer(hostname="rjtf770.m1.fastly-masque.net", port=2499, country_code="JP"),),
         free=True,
     ),
     VpnLocation(
         code="AU",
         name="Australia",
-        servers=(VpnServer(hostname="au.ppm.mozilla.org", port=443, country_code="AU"),),
+        servers=(VpnServer(hostname="ysbk106.m1.fastly-masque.net", port=2499, country_code="AU"),),
         free=True,
     ),
     VpnLocation(
         code="AR",
         name="Argentina",
-        servers=(VpnServer(hostname="ar.ppm.mozilla.org", port=443, country_code="AR"),),
+        servers=(VpnServer(hostname="eze223.m1.fastly-masque.net", port=2499, country_code="AR"),),
         free=True,
     ),
     VpnLocation(
         code="ZA",
         name="South Africa",
-        servers=(VpnServer(hostname="za.ppm.mozilla.org", port=443, country_code="ZA"),),
+        servers=(VpnServer(hostname="faor73.m1.fastly-masque.net", port=2499, country_code="ZA"),),
         free=True,
     ),
 )
@@ -235,11 +256,8 @@ class GuardianClient:
                     url,
                     headers={
                         "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
                         "Accept": "application/json",
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) "
-                            "Gecko/20100101 Firefox/146.0"
-                        ),
                     },
                 )
         except httpx.HTTPError as exc:
@@ -320,7 +338,7 @@ def parse_serverlist_records(payload: dict[str, Any]) -> list[VpnLocation]:
     if not isinstance(records, list):
         return []
 
-    by_code: dict[str, tuple[str, list[VpnServer]]] = {}
+    by_code: dict[str, tuple[str, list[VpnServer], bool]] = {}
     for rec in records:
         if not isinstance(rec, dict):
             continue
@@ -330,6 +348,15 @@ def parse_serverlist_records(payload: dict[str, Any]) -> list[VpnLocation]:
         name = str(rec.get("name") or rec.get("country") or code).strip()
         if code == "REC":
             name = "Nearest Hub (Anycast)"
+        is_free = (
+            True
+            if code == "REC"
+            else (
+                (not bool(rec["locked"]))
+                if isinstance(rec.get("locked"), bool)
+                else (code in FREE_LOCATION_CODES)
+            )
+        )
 
         servers_out: list[VpnServer] = []
         cities = rec.get("cities")
@@ -354,24 +381,24 @@ def parse_serverlist_records(payload: dict[str, Any]) -> list[VpnLocation]:
         if not servers_out:
             continue
         if code in by_code:
-            existing_name, existing_list = by_code[code]
+            existing_name, existing_list, existing_free = by_code[code]
             existing_hosts = {(x.hostname, x.port) for x in existing_list}
             for srv in servers_out:
                 if (srv.hostname, srv.port) not in existing_hosts:
                     existing_list.append(srv)
-            by_code[code] = (existing_name, existing_list)
+            by_code[code] = (existing_name, existing_list, existing_free or is_free)
         else:
-            by_code[code] = (name, servers_out)
+            by_code[code] = (name, servers_out, is_free)
 
     locations: list[VpnLocation] = []
-    for code, (name, servers) in by_code.items():
+    for code, (name, servers, is_free) in by_code.items():
         non_quarantined = [s for s in servers if not s.quarantined] or servers
         locations.append(
             VpnLocation(
                 code=code,
                 name=name,
                 servers=tuple(non_quarantined),
-                free=(code in FREE_LOCATION_CODES),
+                free=is_free,
             )
         )
 
@@ -464,11 +491,11 @@ class ServerListClient:
         return []
 
 
-async def probe_server_tls_rtt(server: VpnServer, *, timeout_s: float = 3.5) -> int | None:
+async def probe_server_tls_rtt(server: VpnServer, *, timeout_s: float = 6.0) -> int | None:
     """Measure zero-data TLS handshake RTT in milliseconds to a VPN server; None if blocked."""
-    ssl_ctx = ssl.create_default_context()
-    ssl_ctx.set_alpn_protocols(["http/1.1"])
+    ssl_ctx = get_vpn_ssl_context(alpn=("http/1.1",))
     target_host = server.resolved_ip or server.hostname
+    family = socket.AF_UNSPEC if ":" in target_host else socket.AF_INET
     t0 = time.monotonic()
     try:
         reader, writer = await asyncio.wait_for(
@@ -477,6 +504,7 @@ async def probe_server_tls_rtt(server: VpnServer, *, timeout_s: float = 3.5) -> 
                 port=server.port,
                 ssl=ssl_ctx,
                 server_hostname=server.hostname,
+                family=family,
             ),
             timeout=timeout_s,
         )
@@ -493,7 +521,7 @@ async def probe_server_tls_rtt(server: VpnServer, *, timeout_s: float = 3.5) -> 
 async def probe_locations_concurrent(
     locations: list[VpnLocation],
     *,
-    timeout_s: float = 3.5,
+    timeout_s: float = 6.0,
 ) -> list[VpnLocation]:
     """Concurrently probe locations via zero-data TLS handshakes and attach RTT/reachability."""
 

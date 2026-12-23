@@ -93,8 +93,8 @@ class GuardianClient(
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}/api/v1/fpn/token")
             .header("Authorization", "Bearer $accessToken")
+            .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .header("User-Agent", FxaAuthManager.FIREFOX_UA)
             .get()
             .build()
 
@@ -151,7 +151,7 @@ class GuardianClient(
         return FALLBACK_LOCATIONS
     }
 
-    suspend fun probeLocationsConcurrent(locations: List<VpnLocation>, timeoutMs: Int = 3500): List<VpnLocation> =
+    suspend fun probeLocationsConcurrent(locations: List<VpnLocation>, timeoutMs: Int = 6000): List<VpnLocation> =
         coroutineScope {
             locations.map { loc ->
                 async(Dispatchers.IO) {
@@ -183,13 +183,13 @@ class GuardianClient(
             "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"
 
         val FALLBACK_LOCATIONS: List<VpnLocation> = listOf(
-            VpnLocation("REC", "Nearest Hub (Anycast)", listOf(VpnServer("global.ppm.mozilla.org", 443, countryCode = "REC")), free = true),
-            VpnLocation("US", "United States", listOf(VpnServer("us.ppm.mozilla.org", 443, countryCode = "US")), free = true),
-            VpnLocation("DE", "Germany", listOf(VpnServer("de.ppm.mozilla.org", 443, countryCode = "DE")), free = true),
-            VpnLocation("JP", "Japan", listOf(VpnServer("jp.ppm.mozilla.org", 443, countryCode = "JP")), free = true),
-            VpnLocation("AU", "Australia", listOf(VpnServer("au.ppm.mozilla.org", 443, countryCode = "AU")), free = true),
-            VpnLocation("AR", "Argentina", listOf(VpnServer("ar.ppm.mozilla.org", 443, countryCode = "AR")), free = true),
-            VpnLocation("ZA", "South Africa", listOf(VpnServer("za.ppm.mozilla.org", 443, countryCode = "ZA")), free = true)
+            VpnLocation("REC", "Nearest Hub (Anycast)", listOf(VpnServer("p.m1.fastly-masque.net", 2499, countryCode = "REC")), free = true),
+            VpnLocation("US", "United States", listOf(VpnServer("us.m1.fastly-masque.net", 2499, countryCode = "US")), free = true),
+            VpnLocation("DE", "Germany", listOf(VpnServer("muc139.m1.fastly-masque.net", 2499, countryCode = "DE")), free = true),
+            VpnLocation("JP", "Japan", listOf(VpnServer("rjtf770.m1.fastly-masque.net", 2499, countryCode = "JP")), free = true),
+            VpnLocation("AU", "Australia", listOf(VpnServer("ysbk106.m1.fastly-masque.net", 2499, countryCode = "AU")), free = true),
+            VpnLocation("AR", "Argentina", listOf(VpnServer("eze223.m1.fastly-masque.net", 2499, countryCode = "AR")), free = true),
+            VpnLocation("ZA", "South Africa", listOf(VpnServer("faor73.m1.fastly-masque.net", 2499, countryCode = "ZA")), free = true)
         )
 
         fun parseJwtTimes(jwt: String): Pair<Long, Long> {
@@ -216,7 +216,7 @@ class GuardianClient(
         fun parseServerListJson(rawJson: String): List<VpnLocation> {
             val root = runCatching { Json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return emptyList()
             val data = root["data"]?.jsonArray ?: return emptyList()
-            val byCode = linkedMapOf<String, Pair<String, MutableList<VpnServer>>>()
+            val byCode = linkedMapOf<String, Triple<String, MutableList<VpnServer>, Boolean>>()
 
             for (elem in data) {
                 val rec = elem as? JsonObject ?: continue
@@ -224,6 +224,8 @@ class GuardianClient(
                     ?.takeIf(String::isNotEmpty) ?: continue
                 val name = if (code == "REC") "Nearest Hub (Anycast)"
                 else (rec["name"] ?: rec["country"])?.jsonPrimitive?.content?.trim()?.ifEmpty { code } ?: code
+                val locked = rec["locked"]?.jsonPrimitive?.booleanOrNull
+                val isFree = if (code == "REC") true else if (locked != null) !locked else (code in FREE_LOCATION_CODES)
 
                 val servers = mutableListOf<VpnServer>()
                 rec["cities"]?.jsonArray?.forEach { cElem ->
@@ -241,19 +243,22 @@ class GuardianClient(
                 if (existing != null) {
                     val seen = existing.second.map { it.hostname to it.port }.toMutableSet()
                     servers.filter { seen.add(it.hostname to it.port) }.forEach(existing.second::add)
+                    if (isFree && !existing.third) {
+                        byCode[code] = Triple(existing.first, existing.second, true)
+                    }
                 } else {
-                    byCode[code] = name to servers
+                    byCode[code] = Triple(name, servers, isFree)
                 }
             }
 
-            return byCode.map { (code, pair) ->
-                val (name, list) = pair
+            return byCode.map { (code, triple) ->
+                val (name, list, isFree) = triple
                 val usable = list.filterNot { it.quarantined }.ifEmpty { list }
                 VpnLocation(
                     code = code,
                     name = name,
                     servers = usable,
-                    free = code in FREE_LOCATION_CODES
+                    free = isFree
                 )
             }.sortedWith(compareBy<VpnLocation>({ if (it.code == "REC") 0 else if (it.free) 1 else 2 }, { it.name }))
         }

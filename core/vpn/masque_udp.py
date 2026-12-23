@@ -6,13 +6,14 @@ import asyncio
 import contextlib
 import ipaddress
 import socket
-import ssl
 import struct
 from urllib.parse import quote
 
 import h2.config
 import h2.connection
 import h2.events
+
+from core.vpn.guardian import get_vpn_ssl_context
 
 # Fastly Firefox VPN UDP port allowlist (WebRTC/STUN/TURN/media; QUIC 80/443 dropped by default).
 ALLOWED_MASQUE_FIXED_PORTS: frozenset[int] = frozenset({3478, 8080, 8443})
@@ -185,14 +186,15 @@ class MasqueUdpStream:
 
     async def open(self, *, timeout_s: float = 8.0) -> bool:
         """Establish TLS+HTTP/2 CONNECT-UDP stream and wait for 200 OK."""
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.set_alpn_protocols(["h2"])
+        ssl_ctx = get_vpn_ssl_context(alpn=("h2",))
+        family = socket.AF_UNSPEC if ":" in self.server_ip else socket.AF_INET
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(
                 host=self.server_ip,
                 port=self.server_port,
                 ssl=ssl_ctx,
                 server_hostname=self.server_host,
+                family=family,
             ),
             timeout=timeout_s,
         )

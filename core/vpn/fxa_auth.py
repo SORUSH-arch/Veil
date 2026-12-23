@@ -362,10 +362,6 @@ class FxaAuthClient:
                         headers={
                             "Content-Type": "application/json",
                             "Authorization": hawk,
-                            "User-Agent": (
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) "
-                                "Gecko/20100101 Firefox/146.0"
-                            ),
                         },
                     )
             except httpx.HTTPError as exc:
@@ -398,6 +394,13 @@ class FxaAuthClient:
                     "Please sign in to Firefox/Mozilla again.",
                     errno=110,
                     status=resp.status_code,
+                )
+            if resp.status_code == 406:
+                raise FxaAuthError(
+                    "Mozilla account server rejected the request (HTTP 406). "
+                    "If on a restricted network or relay, configure a Cloudflare Bridge.",
+                    errno=int(errno) if isinstance(errno, int) else None,
+                    status=406,
                 )
             msg = str(payload.get("message") or f"HTTP {resp.status_code}")
             raise FxaAuthError(

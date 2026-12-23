@@ -65,11 +65,17 @@ def _default_spawn(argv: list[str]) -> subprocess.Popen[bytes]:
     creationflags = (
         int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
     )
+    cwd: str | None = None
+    if argv:
+        parent = Path(argv[0]).parent
+        if parent.is_dir():
+            cwd = str(parent)
     return subprocess.Popen(  # noqa: S603
         argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        cwd=cwd,
         creationflags=creationflags,
     )
 
@@ -157,12 +163,22 @@ def build_windows_setup_commands(
             "interface",
             "ipv4",
             "set",
+            "interface",
+            f"interface={tun_name}",
+            "metric=1",
+            "dadtransmits=0",
+        ],
+        [
+            "netsh",
+            "interface",
+            "ipv4",
+            "set",
             "address",
             f"name={tun_name}",
             "source=static",
             f"address={TUN_IPV4}",
             f"mask={TUN_NETMASK}",
-        ]
+        ],
     ]
     for ip in pinned_ipv4:
         route_cmd = [
@@ -411,11 +427,18 @@ class SystemTunnelManager:
         all_pins: list[str],
         ipv4_pins: list[str],
     ) -> dict[str, Any]:
+        probe_ip = ipv4_pins[0] if ipv4_pins else "1.1.1.1"
         uplink_ps = (
+            f"$r = Find-NetRoute -RemoteIPAddress '{probe_ip}' -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.PSObject.Properties['NextHop'] -and "
+            f"$_.InterfaceAlias -ne '{WIN_TUN_NAME}' }} | "
+            "Select-Object -First 1; "
+            "if (-not $r) { "
             "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 "
             "-PolicyStore ActiveStore -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.InterfaceAlias -ne '{WIN_TUN_NAME}' }} | "
-            "Sort-Object RouteMetric | Select-Object -First 1; "
+            "Sort-Object RouteMetric | Select-Object -First 1 "
+            "}; "
             'if ($r) { Write-Output "$($r.ifIndex)|$($r.NextHop)" }'
         )
         up_res = self._exec(
@@ -434,10 +457,10 @@ class SystemTunnelManager:
         )
 
         self._proc = self._spawn(
-            [tun_bin, "-device", WIN_TUN_NAME, "-proxy", f"socks5://{proxy_host}:{proxy_port}"]
+            [tun_bin, "--device", WIN_TUN_NAME, "--proxy", f"socks5://{proxy_host}:{proxy_port}"]
         )
         # Wait for Wintun adapter to appear.
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 30.0
         adapter_ready = False
         while time.monotonic() < deadline:
             if not self.active:
@@ -468,6 +491,13 @@ class SystemTunnelManager:
             uplink_gw=gw,
             pinned_ipv4=ipv4_pins,
         ):
+            if cmd[:5] == ["netsh", "interface", "ipv4", "add", "route"]:
+                del_cmd = [
+                    "delete" if i == 3 else tok
+                    for i, tok in enumerate(cmd)
+                    if not tok.startswith("metric=")
+                ]
+                self._exec(del_cmd, 10.0)
             res = self._exec(cmd, 15.0)
             if res.returncode != 0:
                 self.stop()
@@ -508,7 +538,7 @@ class SystemTunnelManager:
         )
 
         self._proc = self._spawn(
-            [tun_bin, "-device", LINUX_TUN_NAME, "-proxy", f"socks5://{proxy_host}:{proxy_port}"]
+            [tun_bin, "--device", LINUX_TUN_NAME, "--proxy", f"socks5://{proxy_host}:{proxy_port}"]
         )
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
@@ -576,7 +606,7 @@ class SystemTunnelManager:
 
         before_utuns = set(parse_macos_utun_list(self._exec(["ifconfig"], 5.0).stdout))
         self._proc = self._spawn(
-            [tun_bin, "-device", "utun", "-proxy", f"socks5://{proxy_host}:{proxy_port}"]
+            [tun_bin, "--device", "utun", "--proxy", f"socks5://{proxy_host}:{proxy_port}"]
         )
         utun_name: str | None = None
         deadline = time.monotonic() + 10.0

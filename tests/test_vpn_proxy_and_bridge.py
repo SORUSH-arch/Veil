@@ -213,3 +213,28 @@ def test_socks5_and_http_connect_tracker_blocking_and_loopback_bypass() -> None:
             await echo_srv.wait_closed()
 
     asyncio.run(_run())
+
+
+def test_proxy_stop_does_not_hang_with_open_keepalive_client() -> None:
+    async def _run() -> None:
+        async def _fake_pass() -> str:
+            return "fake.jwt.pass"
+
+        proxy = VeilLocalProxyServer(
+            server=VpnServer(hostname="p.m1.fastly-masque.net", port=2499, country_code="REC"),
+            get_pass_token=_fake_pass,
+            listen_host="127.0.0.1",
+            listen_port=0,
+        )
+        proxy_port = await proxy.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        try:
+            # Keep TCP client socket open without sending data; stop() must still finish fast.
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(proxy.stop(), timeout=1.0)
+            assert not proxy.is_running
+        finally:
+            writer.close()
+            _ = reader
+
+    asyncio.run(_run())

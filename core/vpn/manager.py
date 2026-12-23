@@ -235,7 +235,7 @@ class VeilVpnManager:
             if fetched:
                 self._locations = fetched
         if probe_rtt:
-            probed = self._run_coro(probe_locations_concurrent(self._locations), timeout=15.0)
+            probed = self._run_coro(probe_locations_concurrent(self._locations), timeout=20.0)
             self._locations = probed
         return list(self._locations)
 
@@ -283,7 +283,11 @@ class VeilVpnManager:
     ) -> tuple[VpnLocation, VpnServer]:
         code_norm = location_code.strip()
         if code_norm.lower() == "fastest":
-            probed = self.list_locations(refresh=False, probe_rtt=True)
+            free_candidates = [loc for loc in self._locations if loc.free and loc.servers]
+            to_probe = free_candidates if free_candidates else list(self._locations)
+            probed = self._run_coro(probe_locations_concurrent(to_probe), timeout=20.0)
+            probed_by_code = {loc.code: loc for loc in probed}
+            self._locations = [probed_by_code.get(loc.code, loc) for loc in self._locations]
             free_reachable = [
                 loc for loc in probed if loc.free and loc.reachable and loc.rtt_ms is not None
             ]
@@ -427,14 +431,16 @@ class VeilVpnManager:
 
             # 5. Collect exact pinned upstream IPs (Fastly + Guardian + Bridge if set).
             pinned: list[str] = []
+            if server_ip:
+                pinned.append(server_ip)
             for host_to_pin in [server.hostname, GUARDIAN_HOST, "api.accounts.firefox.com"]:
-                for ip in resolve_with_fastly_fallback(host_to_pin)[:2]:
-                    if ip not in pinned:
+                for ip in resolve_with_fastly_fallback(host_to_pin):
+                    if ":" not in ip and ip not in pinned:
                         pinned.append(ip)
             if norm_bridge:
                 bhost = bridge_host(norm_bridge)
-                for ip in resolve_with_fastly_fallback(bhost)[:2]:
-                    if ip not in pinned:
+                for ip in resolve_with_fastly_fallback(bhost):
+                    if ":" not in ip and ip not in pinned:
                         pinned.append(ip)
 
             tun_iface = ""

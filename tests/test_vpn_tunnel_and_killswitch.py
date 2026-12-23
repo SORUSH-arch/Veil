@@ -86,6 +86,8 @@ def test_windows_linux_macos_tunnel_command_builders() -> None:
         pinned_ipv4=["198.51.100.10"],
     )
     flat_win = " ".join(" ".join(c) for c in win_cmds)
+    assert "dadtransmits=0" in flat_win
+    assert "metric=1" in flat_win
     assert f"address={TUN_IPV4}" in flat_win
     assert "198.51.100.10" in flat_win
     assert TUN_DNS_IPV4 in flat_win
@@ -154,7 +156,8 @@ def test_system_tunnel_manager_linux_lifecycle_and_crash_recovery(tmp_path: Path
     )
     assert res["active"] is True
     assert res["interface"] == "veil0"
-    assert spawned and "-proxy" in spawned[0]
+    assert spawned and "--device" in spawned[0] and "--proxy" in spawned[0]
+    assert "-device" not in spawned[0] and "-proxy" not in spawned[0]
     assert "socks5://127.0.0.1:1080" in spawned[0]
     entry = store.get_subsystem("vpn_tunnel")
     assert entry is not None and entry.get("veil_owned") is True

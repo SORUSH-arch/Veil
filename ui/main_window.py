@@ -1187,6 +1187,10 @@ class VeilMainWindow(QWidget):
                 self.error_banner.show_error(f"Invalid lookup proxy URL: {exc}", show_retry=False)
                 self.activity_log.append_event("ERROR", f"Invalid lookup proxy URL: {exc}")
                 return
+        if proxy is None:
+            vpn_st = self.vpn_manager.status()
+            if vpn_st.state == "connected" and vpn_st.proxy_port > 0:
+                proxy = f"http://127.0.0.1:{vpn_st.proxy_port}"
         self.refresh_btn.setEnabled(False)
         self.worker = LookupWorker(
             self.detector,

@@ -6,16 +6,16 @@ import asyncio
 import contextlib
 import ipaddress
 import socket
-import ssl
 import struct
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 from core.hosts_common import TRACKER_DOMAINS
 from core.vpn.bridge import open_bridge_tcp
-from core.vpn.guardian import resolve_with_fastly_fallback
+from core.vpn.guardian import get_vpn_ssl_context, resolve_with_fastly_fallback
 from core.vpn.masque_udp import (
     MasqueUdpStream,
     build_socks5_udp,
@@ -183,8 +183,7 @@ async def dial_fastly_tls(
     timeout_s: float = UPSTREAM_TIMEOUT_S,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Task[None] | None]:
     """Dial TLS 1.3 to a Fastly VPN server with 4-way route racing or Bridge fallback."""
-    ssl_ctx = ssl.create_default_context()
-    ssl_ctx.set_alpn_protocols(["http/1.1"])
+    ssl_ctx = get_vpn_ssl_context(alpn=("http/1.1",))
 
     if bridge_url:
         raw_r, raw_w, pump = await open_bridge_tcp(
@@ -226,12 +225,14 @@ async def dial_fastly_tls(
     targets = targets[:ROUTE_RACE_COUNT]
 
     async def _attempt(host_ip: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        family = socket.AF_UNSPEC if ":" in host_ip else socket.AF_INET
         return await asyncio.wait_for(
             asyncio.open_connection(
                 host=host_ip,
                 port=server.port,
                 ssl=ssl_ctx,
                 server_hostname=server.hostname,
+                family=family,
             ),
             timeout=timeout_s,
         )
@@ -356,6 +357,8 @@ class VeilLocalProxyServer:
         self._bound_port: int = listen_port
         self._ip_to_domain: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._udp_transports: set[asyncio.DatagramTransport] = set()
+        self._active_writers: set[asyncio.StreamWriter] = set()
+        self._doh_client: Any = None
         self._running = False
 
     @property
@@ -413,6 +416,15 @@ class VeilLocalProxyServer:
 
     async def stop(self) -> None:
         self._running = False
+        doh_client = self._doh_client
+        self._doh_client = None
+        if doh_client is not None:
+            with contextlib.suppress(Exception):
+                await doh_client.aclose()
+        for writer in list(self._active_writers):
+            with contextlib.suppress(Exception):
+                writer.close()
+        self._active_writers.clear()
         for tr in list(self._udp_transports):
             with contextlib.suppress(Exception):
                 tr.close()
@@ -420,7 +432,7 @@ class VeilLocalProxyServer:
         if self._tcp_server is not None:
             self._tcp_server.close()
             with contextlib.suppress(Exception):
-                await self._tcp_server.wait_closed()
+                await asyncio.wait_for(self._tcp_server.wait_closed(), timeout=2.0)
             self._tcp_server = None
 
     async def _dial_upstream(
@@ -493,64 +505,39 @@ class VeilLocalProxyServer:
                     self._record_ip_domain(ip, qname)
             return resp
 
-        reader: asyncio.StreamReader | None = None
-        writer: asyncio.StreamWriter | None = None
-        pump: asyncio.Task[None] | None = None
         try:
-            reader, writer, pump = await self._dial_upstream(DOH_HOST, 443)
-            # Upgrade tunneled stream to TLS for end-to-end encrypted DoH to cloudflare-dns.com.
-            ssl_ctx = ssl.create_default_context()
-            loop = asyncio.get_running_loop()
-            new_tr = await asyncio.wait_for(
-                loop.start_tls(
-                    writer.transport,
-                    writer.transport.get_protocol(),
-                    ssl_ctx,
-                    server_hostname=DOH_HOST,
-                ),
-                timeout=8.0,
-            )
-            writer._transport = new_tr  # type: ignore[attr-defined]
-            http_req = (
-                f"POST {DOH_PATH} HTTP/1.1\r\n"
-                f"Host: {DOH_HOST}\r\n"
-                f"Content-Type: application/dns-message\r\n"
-                f"Accept: application/dns-message\r\n"
-                f"Content-Length: {len(dns_query)}\r\n"
-                f"Connection: close\r\n"
-                f"\r\n"
-            ).encode("ascii") + dns_query
-            writer.write(http_req)
-            await asyncio.wait_for(writer.drain(), timeout=8.0)
+            import httpx
 
-            raw_resp = await asyncio.wait_for(reader.read(65_536), timeout=8.0)
-            if b"\r\n\r\n" not in raw_resp:
+            if self._doh_client is None:
+                self._doh_client = httpx.AsyncClient(
+                    proxy=f"http://127.0.0.1:{self.port}",
+                    verify=get_vpn_ssl_context(),
+                    timeout=8.0,
+                    trust_env=False,
+                    follow_redirects=False,
+                )
+            resp = await self._doh_client.post(
+                f"https://{DOH_HOST}{DOH_PATH}",
+                content=dns_query,
+                headers={
+                    "Content-Type": "application/dns-message",
+                    "Accept": "application/dns-message",
+                },
+            )
+            if resp.status_code != 200 or len(resp.content) < 12:
                 return None
-            head_b, body = raw_resp.split(b"\r\n\r\n", 1)
-            head_txt = head_b.decode("latin1", errors="replace")
-            if " 200 " not in head_txt.split("\r\n", 1)[0]:
-                return None
-            # Handle chunked transfer encoding if returned by DoH server.
-            if "transfer-encoding: chunked" in head_txt.lower():
-                body = _decode_chunked_body(body)
-            if len(body) >= 12:
-                if qname:
-                    for ip in _extract_dns_answer_ips(body):
-                        self._record_ip_domain(ip, qname)
-                return body
-            return None
+            body = resp.content
+            if qname:
+                for ip in _extract_dns_answer_ips(body):
+                    self._record_ip_domain(ip, qname)
+            return body
         except Exception:
             return None
-        finally:
-            if pump is not None:
-                pump.cancel()
-            if writer is not None:
-                with contextlib.suppress(Exception):
-                    writer.close()
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        self._active_writers.add(writer)
         self.counters.active_connections += 1
         try:
             first = await asyncio.wait_for(reader.read(1), timeout=10.0)
@@ -563,6 +550,7 @@ class VeilLocalProxyServer:
         except Exception:  # noqa: S110
             pass
         finally:
+            self._active_writers.discard(writer)
             self.counters.active_connections = max(0, self.counters.active_connections - 1)
             with contextlib.suppress(Exception):
                 writer.close()
@@ -866,10 +854,12 @@ class VeilLocalProxyServer:
         import httpx
 
         proxy_url = f"http://127.0.0.1:{self.port}"
+        ssl_ctx = get_vpn_ssl_context()
         for probe_url in ("https://api.ipify.org", "https://1.1.1.1/cdn-cgi/trace"):
             try:
                 async with httpx.AsyncClient(
                     proxy=proxy_url,
+                    verify=ssl_ctx,
                     timeout=timeout_s,
                     trust_env=False,
                     follow_redirects=False,

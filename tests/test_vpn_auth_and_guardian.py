@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import sys
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from core.vpn.guardian import (
     GuardianClient,
     GuardianError,
     fastly_fallback_ips,
+    get_vpn_ssl_context,
     parse_jwt_times,
     parse_serverlist_records,
     parse_usage_headers,
@@ -74,6 +76,8 @@ def test_fxa_auth_client_clock_skew_retry_and_cache(tmp_path: Path) -> None:
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        # Must not spoof Firefox User-Agent (triggers Fastly Varnish HTTP 406).
+        assert "Mozilla/5.0" not in request.headers.get("User-Agent", "")
         calls.append(request.headers.get("Authorization", ""))
         if len(calls) == 1:
             return httpx.Response(
@@ -132,6 +136,8 @@ def test_guardian_client_pass_quota_rotation_and_region_block() -> None:
     assert exp == 1700003600.0
 
     def handler(request: httpx.Request) -> httpx.Response:
+        # Must not spoof Firefox User-Agent (triggers Fastly Varnish HTTP 406).
+        assert "Mozilla/5.0" not in request.headers.get("User-Agent", "")
         if request.url.path == "/api/v1/fpn/token":
             return httpx.Response(
                 200,
@@ -180,26 +186,44 @@ def test_fastly_anycast_fallback_and_serverlist_parsing() -> None:
             {
                 "code": "DE",
                 "name": "Germany",
+                "locked": False,
                 "cities": [
                     {
                         "name": "Frankfurt",
                         "servers": [
-                            {"hostname": "de1.ppm.mozilla.org", "port": 443},
+                            {"hostname": "muc139.m1.fastly-masque.net", "port": 2499},
                         ],
                     }
                 ],
             },
             {
+                "code": "NL",
+                "name": "Netherlands",
+                "locked": True,
+                "servers": [{"hostname": "ams123.m1.fastly-masque.net", "port": 2499}],
+            },
+            {
                 "code": "REC",
                 "name": "Recommended",
-                "servers": [{"hostname": "global.ppm.mozilla.org", "port": 443}],
+                "locked": True,
+                "servers": [{"hostname": "p.m1.fastly-masque.net", "port": 2499}],
             },
         ]
     }
     locs = parse_serverlist_records(payload)
-    codes = {loc.code for loc in locs}
-    assert {"DE", "REC"}.issubset(codes)
+    by_code = {loc.code: loc for loc in locs}
+    assert {"DE", "NL", "REC"}.issubset(by_code)
+    assert by_code["DE"].free is True
+    assert by_code["NL"].free is False
+    assert by_code["REC"].free is True
     assert len(FALLBACK_LOCATIONS) >= 6
+    assert all(
+        srv.hostname.endswith(".m1.fastly-masque.net") and srv.port == 2499
+        for loc in FALLBACK_LOCATIONS
+        for srv in loc.servers
+    )
+    ssl_ctx = get_vpn_ssl_context(alpn=("http/1.1",))
+    assert ssl_ctx.verify_mode == ssl.CERT_REQUIRED
 
 
 def test_firefox_profile_discovery_across_os(tmp_path: Path) -> None:

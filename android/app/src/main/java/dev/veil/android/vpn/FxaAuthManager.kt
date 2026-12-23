@@ -138,7 +138,7 @@ class FxaAuthManager(
                 .url(url)
                 .header("Authorization", hawk)
                 .header("Content-Type", "application/json")
-                .header("User-Agent", FIREFOX_UA)
+                .header("Accept", "application/json")
                 .post(bodyBytes.toRequestBody("application/json".toMediaType()))
                 .build()
 
