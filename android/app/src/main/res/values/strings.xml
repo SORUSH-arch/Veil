@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Veil</string>
+    <string name="vpn_service_label">Veil DNS Shield</string>
+    <string name="tile_label">Veil Shield</string>
+    <string name="notif_channel_monitor">Veil Shield Monitor</string>
+    <string name="notif_channel_alerts">Veil Privacy Alerts</string>
+    <string name="widget_description">Glanceable Veil shield status, exit IP, and timezone parity</string>
+</resources>

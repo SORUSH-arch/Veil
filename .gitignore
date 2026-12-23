@@ -11,3 +11,10 @@ htmlcov/
 *.egg-info/
 .veil-upgrade/
 .veil-port/
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.idea/
+*.jks
+*.keystore
