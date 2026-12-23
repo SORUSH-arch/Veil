@@ -241,4 +241,66 @@ class VeilVpnProtocolTest {
             proxy.stop()
         }
     }
+
+    @Test
+    fun `fxa falls back to webview transport when direct okHttp gets HTTP 406`() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(406).addHeader("Via", "1.1 varnish").setBody(""))
+        server.start()
+        try {
+            var capturedHawk = ""
+            var capturedUrl = ""
+            val mgr = FxaAuthManager(
+                storeFile = tempFolder.newFile("auth_wv_ok.json"),
+                apiBase = server.url("/v1").toString().trimEnd('/'),
+                webViewFallback = { url, hawk, _ ->
+                    capturedUrl = url
+                    capturedHawk = hawk
+                    FxaHttpResult(200, """{"access_token":"wv.jwt.tok","expires_in":86400}""", via = "webview")
+                }
+            )
+            val acct = MozillaAccount(sessionToken = "a1b2c3d4".repeat(8), verified = true)
+            val cached = mgr.getAccessToken(acct, forceRefresh = true)
+            assertEquals("wv.jwt.tok", cached.token)
+            assertTrue(capturedUrl.endsWith("/v1/oauth/token"))
+            assertTrue(capturedHawk.startsWith("Hawk id="))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `fxa surfaces multi-transport 406 diagnostics when both direct and webview get 406`() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(406).addHeader("Via", "1.1 varnish").setBody(""))
+        server.start()
+        try {
+            val mgr = FxaAuthManager(
+                storeFile = tempFolder.newFile("auth_wv_406.json"),
+                apiBase = server.url("/v1").toString().trimEnd('/'),
+                webViewFallback = { _, _, _ -> FxaHttpResult(406, "", via = "webview") }
+            )
+            val acct = MozillaAccount(sessionToken = "a1b2c3d4".repeat(8), verified = true)
+            val ex = try {
+                mgr.getAccessToken(acct, forceRefresh = true)
+                null
+            } catch (e: FxaAuthException) {
+                e
+            }
+            assertNotNull(ex)
+            assertEquals(406, ex!!.statusCode)
+            assertTrue("Expected direct=406 in ${ex.message}", ex.message!!.contains("direct=406"))
+            assertTrue("Expected webview=406 in ${ex.message}", ex.message!!.contains("webview=406"))
+            assertTrue("Expected via=1.1 varnish in ${ex.message}", ex.message!!.contains("via=1.1 varnish"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `bridge chunked transfer encoding decoder handles multi-chunk bodies`() {
+        val chunked = "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        val decoded = BridgeWebSocketTunnel.decodeChunkedBody(chunked)
+        assertEquals("hello world", String(decoded, Charsets.UTF_8))
+    }
 }

@@ -7,9 +7,13 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.security.SecureRandom
@@ -19,6 +23,9 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Foxhole-compatible Cloudflare Worker Bridge over WebSocket (`wss://<worker>/<key>/<host>:<port>`).
@@ -218,6 +225,151 @@ export default {
             queue.offer(ByteArray(0))
             runCatching { ws.close(1000, "done") }
         }
+    }
+
+    data class BridgeHttpResponse(
+        val statusCode: Int,
+        val headers: Map<String, String>,
+        val body: ByteArray
+    )
+
+    fun executeHttpsOverBridge(
+        bridgeUrl: String,
+        method: String,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray? = null,
+        timeoutMs: Int = 15_000
+    ): BridgeHttpResponse {
+        val uri = URI(url)
+        val host = uri.host ?: throw IOException("Invalid target URL: $url")
+        val port = if (uri.port > 0) uri.port else 443
+        val rawPath = uri.rawPath.ifEmpty { "/" }
+        val resource = if (!uri.rawQuery.isNullOrEmpty()) "$rawPath?${uri.rawQuery}" else rawPath
+        val hostHeader = if (port != 443) "$host:$port" else host
+
+        val br = openRawStream(bridgeUrl, host, port, timeoutMs = timeoutMs.toLong())
+        val localSrv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        var clientSock: Socket? = null
+        var serverSide: Socket? = null
+        var tls: SSLSocket? = null
+        try {
+            clientSock = Socket("127.0.0.1", localSrv.localPort)
+            serverSide = localSrv.accept()
+            localSrv.close()
+
+            val srvSock = serverSide
+            val tIn = Thread({
+                runCatching { br.input.copyTo(srvSock.getOutputStream()) }
+                runCatching { srvSock.close() }
+                runCatching { br.close() }
+            }, "VeilBridgeHttpsRx").apply { isDaemon = true; start() }
+            val tOut = Thread({
+                runCatching { srvSock.getInputStream().copyTo(br.output) }
+                runCatching { srvSock.close() }
+                runCatching { br.close() }
+            }, "VeilBridgeHttpsTx").apply { isDaemon = true; start() }
+
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            tls = factory.createSocket(clientSock, host, port, true) as SSLSocket
+            val params = tls.sslParameters
+            params.serverNames = listOf(SNIHostName(host))
+            params.applicationProtocols = arrayOf("http/1.1")
+            tls.sslParameters = params
+            tls.soTimeout = timeoutMs
+            tls.startHandshake()
+
+            val reqHead = buildString {
+                append("$method $resource HTTP/1.1\r\n")
+                append("Host: $hostHeader\r\n")
+                for ((k, v) in headers) {
+                    if (!k.equals("Host", true) && !k.equals("User-Agent", true) && !k.equals("Connection", true)) {
+                        append("$k: $v\r\n")
+                    }
+                }
+                if (body != null) {
+                    append("Content-Length: ${body.size}\r\n")
+                }
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+
+            tls.outputStream.write(reqHead)
+            if (body != null && body.isNotEmpty()) {
+                tls.outputStream.write(body)
+            }
+            tls.outputStream.flush()
+
+            val rawResp = ByteArrayOutputStream()
+            val buf = ByteArray(16_384)
+            val inp = tls.inputStream
+            while (rawResp.size() < 4 * 1024 * 1024) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                rawResp.write(buf, 0, n)
+            }
+
+            val all = rawResp.toByteArray()
+            val sep = indexOfCrlfCrlf(all)
+            if (sep < 0) throw IOException("Malformed HTTP response over Cloudflare Bridge")
+            val headText = String(all, 0, sep, Charsets.ISO_8859_1)
+            val headLines = headText.split("\r\n")
+            val statusCode = headLines.firstOrNull()?.split(' ')?.getOrNull(1)?.toIntOrNull()
+                ?: throw IOException("Missing HTTP status line over Cloudflare Bridge")
+            val respHeaders = linkedMapOf<String, String>()
+            for (line in headLines.drop(1)) {
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    respHeaders[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                }
+            }
+            val rawBody = all.copyOfRange(sep + 4, all.size)
+            val decodedBody = if (respHeaders["transfer-encoding"]?.contains("chunked", true) == true) {
+                decodeChunkedBody(rawBody)
+            } else {
+                rawBody
+            }
+            tIn.interrupt()
+            tOut.interrupt()
+            return BridgeHttpResponse(statusCode, respHeaders, decodedBody)
+        } finally {
+            runCatching { tls?.close() }
+            runCatching { clientSock?.close() }
+            runCatching { serverSide?.close() }
+            runCatching { localSrv.close() }
+            runCatching { br.close() }
+        }
+    }
+
+    internal fun decodeChunkedBody(raw: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var pos = 0
+        while (pos < raw.size) {
+            var nl = -1
+            for (i in pos until raw.size - 1) {
+                if (raw[i] == '\r'.code.toByte() && raw[i + 1] == '\n'.code.toByte()) {
+                    nl = i
+                    break
+                }
+            }
+            if (nl < 0) break
+            val sizeToken = String(raw, pos, nl - pos, Charsets.US_ASCII).substringBefore(';').trim()
+            val size = sizeToken.toIntOrNull(16) ?: break
+            pos = nl + 2
+            if (size == 0) break
+            val avail = minOf(size, raw.size - pos)
+            if (avail > 0) out.write(raw, pos, avail)
+            pos += size + 2
+        }
+        return out.toByteArray()
+    }
+
+    private fun indexOfCrlfCrlf(data: ByteArray): Int {
+        for (i in 0..data.size - 4) {
+            if (data[i] == '\r'.code.toByte() && data[i + 1] == '\n'.code.toByte() &&
+                data[i + 2] == '\r'.code.toByte() && data[i + 3] == '\n'.code.toByte()
+            ) return i
+        }
+        return -1
     }
 
     private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()

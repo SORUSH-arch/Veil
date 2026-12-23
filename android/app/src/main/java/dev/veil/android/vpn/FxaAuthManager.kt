@@ -13,6 +13,8 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -53,7 +55,8 @@ class FxaAuthException(
 class FxaAuthManager(
     private val storeFile: File,
     private val apiBase: String = FXA_API_BASE,
-    private val client: OkHttpClient = defaultHttpClient()
+    private val client: OkHttpClient = defaultHttpClient(),
+    private val webViewFallback: FxaPostTransport? = null
 ) {
     private val json = Json {
         prettyPrint = true
@@ -99,7 +102,12 @@ class FxaAuthManager(
         writeStore(cur.copy(tokens = cur.tokens - key))
     }
 
-    fun getAccessToken(account: MozillaAccount, forceRefresh: Boolean = false): CachedAccessToken {
+    fun getAccessToken(
+        account: MozillaAccount,
+        forceRefresh: Boolean = false,
+        bridgeUrl: String? = null,
+        proxyPort: Int? = null
+    ): CachedAccessToken {
         account.staticAccessToken?.takeIf(String::isNotBlank)?.let {
             return CachedAccessToken(it, System.currentTimeMillis() + TOKEN_TTL_SEC * 1000L)
         }
@@ -111,7 +119,7 @@ class FxaAuthManager(
             readStore().tokens[key]?.takeIf { it.isFresh() }?.let { return it }
         }
 
-        val fresh = exchangeSessionToken(sessionToken)
+        val fresh = exchangeSessionToken(sessionToken, bridgeUrl = bridgeUrl, proxyPort = proxyPort)
         val cur = readStore()
         val now = System.currentTimeMillis()
         val cleaned = cur.tokens.filterValues { it.expiresAtMs > now } + (key to fresh)
@@ -119,11 +127,24 @@ class FxaAuthManager(
         return fresh
     }
 
-    private fun exchangeSessionToken(sessionToken: String): CachedAccessToken {
+    private fun clientFor(proxyPort: Int?): OkHttpClient {
+        if (proxyPort == null || proxyPort <= 0) return client
+        return client.newBuilder()
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+            .build()
+    }
+
+    private fun exchangeSessionToken(
+        sessionToken: String,
+        bridgeUrl: String? = null,
+        proxyPort: Int? = null
+    ): CachedAccessToken {
         val creds = deriveSessionCredentials(sessionToken)
         val url = "${apiBase.trimEnd('/')}/oauth/token"
         val bodyStr = """{"client_id":"$FIREFOX_CLIENT_ID","grant_type":"fxa-credentials","scope":"$VPN_OAUTH_SCOPE","ttl":$TOKEN_TTL_SEC}"""
         val bodyBytes = bodyStr.toByteArray(Charsets.UTF_8)
+        val activeClient = clientFor(proxyPort)
+        val viaProxy = proxyPort != null && proxyPort > 0
 
         var tsOverride: Long? = null
         for (attempt in 0..1) {
@@ -142,37 +163,99 @@ class FxaAuthManager(
                 .post(bodyBytes.toRequestBody("application/json".toMediaType()))
                 .build()
 
-            var retryTs: Long? = null
-            client.newCall(req).execute().use { resp ->
-                val rawBody = resp.body?.string().orEmpty()
-                val obj = runCatching { Json.parseToJsonElement(rawBody).jsonObject }.getOrNull()
+            val trace = mutableListOf<String>()
+            var finalCode: Int? = null
+            var finalBody = ""
+            var finalVia = ""
+            var lastThrowable: Throwable? = null
 
-                if (resp.isSuccessful) {
-                    val access = obj?.get("access_token")?.jsonPrimitive?.content
-                    if (!access.isNullOrBlank()) {
-                        val ttl = obj["expires_in"]?.jsonPrimitive?.longOrNull ?: TOKEN_TTL_SEC
-                        return CachedAccessToken(access, System.currentTimeMillis() + ttl.coerceAtLeast(60L) * 1000L)
-                    }
+            // 1. Primary OkHttp HTTP/1.1 (direct or through active VPN proxy on renewals).
+            try {
+                activeClient.newCall(req).execute().use { resp ->
+                    finalCode = resp.code
+                    finalBody = resp.body?.string().orEmpty()
+                    finalVia = resp.header("via").orEmpty()
+                    trace.add("${if (viaProxy) "tunnel" else "direct"}=${resp.code}")
                 }
-                val errno = obj?.get("errno")?.jsonPrimitive?.intOrNull
-                val serverTime = obj?.get("serverTime")?.jsonPrimitive?.longOrNull
-                if (errno == 111 && attempt == 0 && serverTime != null) {
-                    retryTs = serverTime
-                } else if (errno == 110) {
-                    throw FxaAuthException("Mozilla session expired. Please sign in again.", errno = 110, statusCode = resp.code)
-                } else if (resp.code == 406) {
-                    throw FxaAuthException(
-                        "Mozilla's edge rejected OAuth request (HTTP 406). Switch networks or configure a Cloudflare Bridge.",
-                        errno = errno,
-                        statusCode = 406
-                    )
+            } catch (t: Throwable) {
+                lastThrowable = t
+                trace.add("${if (viaProxy) "tunnel" else "direct"}=err")
+            }
+
+            // 2. Genuine Chromium WebView fallback if Conscrypt OkHttp hit HTTP 406 or network error.
+            val wvFallback = webViewFallback
+            if ((finalCode == 406 || finalCode == null) && !viaProxy && wvFallback != null) {
+                val wvRes = runCatching { wvFallback.invoke(url, hawk, bodyStr) }.getOrNull()
+                if (wvRes != null) {
+                    trace.add("webview=${wvRes.statusCode}")
+                    val wvObj = runCatching { Json.parseToJsonElement(wvRes.body).jsonObject }.getOrNull()
+                    if (wvRes.statusCode in 200..299 || wvObj?.get("errno") != null || finalCode == null) {
+                        finalCode = wvRes.statusCode
+                        finalBody = wvRes.body
+                    }
                 } else {
-                    val msg = obj?.get("message")?.jsonPrimitive?.content ?: "HTTP ${resp.code}"
-                    throw FxaAuthException("Mozilla OAuth exchange failed ($msg)", errno = errno, statusCode = resp.code)
+                    trace.add("webview=err")
                 }
             }
-            if (retryTs != null) {
-                tsOverride = retryTs
+
+            // 3. Cloudflare Worker Bridge fallback if configured and direct/WebView still blocked/406.
+            if ((finalCode == 406 || finalCode == null) && !bridgeUrl.isNullOrBlank()) {
+                val brRes = runCatching {
+                    BridgeWebSocketTunnel.executeHttpsOverBridge(
+                        bridgeUrl = bridgeUrl,
+                        method = "POST",
+                        url = url,
+                        headers = mapOf(
+                            "Authorization" to hawk,
+                            "Content-Type" to "application/json"
+                        ),
+                        body = bodyBytes
+                    )
+                }.getOrNull()
+                if (brRes != null) {
+                    trace.add("bridge=${brRes.statusCode}")
+                    finalCode = brRes.statusCode
+                    finalBody = String(brRes.body, Charsets.UTF_8)
+                    brRes.headers["via"]?.let { if (it.isNotBlank()) finalVia = it }
+                } else {
+                    trace.add("bridge=err")
+                }
+            }
+
+            val statusCode = finalCode ?: throw FxaAuthException(
+                "Mozilla OAuth unreachable (${trace.joinToString(", ")}): ${lastThrowable?.message ?: "network error"}"
+            )
+            val obj = runCatching { Json.parseToJsonElement(finalBody).jsonObject }.getOrNull()
+
+            if (statusCode in 200..299) {
+                val access = obj?.get("access_token")?.jsonPrimitive?.content
+                if (!access.isNullOrBlank()) {
+                    val ttl = obj["expires_in"]?.jsonPrimitive?.longOrNull ?: TOKEN_TTL_SEC
+                    return CachedAccessToken(access, System.currentTimeMillis() + ttl.coerceAtLeast(60L) * 1000L)
+                }
+            }
+            val errno = obj?.get("errno")?.jsonPrimitive?.intOrNull
+            val serverTime = obj?.get("serverTime")?.jsonPrimitive?.longOrNull
+            if (errno == 111 && attempt == 0 && serverTime != null) {
+                tsOverride = serverTime
+                continue
+            } else if (errno == 110) {
+                throw FxaAuthException("Mozilla session expired. Please sign in again.", errno = 110, statusCode = statusCode)
+            } else if (statusCode == 406) {
+                val viaSuffix = if (finalVia.isNotBlank()) ", via=$finalVia" else ""
+                throw FxaAuthException(
+                    "Mozilla's edge rejected OAuth (HTTP 406; ${trace.joinToString(", ")}$viaSuffix). " +
+                        "Turn off any other VPN on this phone, switch Wi-Fi/mobile data, or configure a Cloudflare Bridge.",
+                    errno = errno,
+                    statusCode = 406
+                )
+            } else {
+                val msg = obj?.get("message")?.jsonPrimitive?.content ?: "HTTP $statusCode"
+                throw FxaAuthException(
+                    "Mozilla OAuth exchange failed ($msg; ${trace.joinToString(", ")})",
+                    errno = errno,
+                    statusCode = statusCode
+                )
             }
         }
         throw FxaAuthException("Mozilla OAuth exchange failed after clock-skew retry")

@@ -25,7 +25,10 @@ class VeilVpnEngine(
     private val blocklistManager: BlocklistManager,
     private val onDnsQueryLogged: (domain: String, blocked: Boolean, upstream: String) -> Unit
 ) {
-    val authManager = FxaAuthManager(File(context.filesDir, "veil_vpn_auth.json"))
+    val authManager = FxaAuthManager(
+        storeFile = File(context.filesDir, "veil_vpn_auth.json"),
+        webViewFallback = WebViewFxaExchanger(context.applicationContext)::post
+    )
     val guardian = GuardianClient(cacheFile = File(context.filesDir, "veil_vpn_servers.json"))
 
     private val _status = MutableStateFlow(VpnRuntimeStatus())
@@ -45,6 +48,9 @@ class VeilVpnEngine(
 
     @Volatile
     private var proxyServer: VeilSocksProxyServer? = null
+
+    @Volatile
+    private var activeBridgeUrl: String? = null
 
     init {
         refreshAccountStatus()
@@ -100,21 +106,35 @@ class VeilVpnEngine(
         probed
     }
 
-    private fun obtainFreshPass(force: Boolean = false): String {
+    private fun obtainFreshPass(
+        force: Boolean = false,
+        bridgeUrl: String? = activeBridgeUrl
+    ): String {
         val acct = account?.takeIf { it.isAuthenticated }
             ?: throw FxaAuthException("Sign in to a free Mozilla account first.")
         val cached = currentPass
         if (!force && cached != null && !guardian.shouldRotate(cached)) {
             return cached.token
         }
-        val access = authManager.getAccessToken(acct, forceRefresh = force)
+        val activeProxyPort = proxyServer?.takeIf { it.isRunning }?.boundPort?.takeIf { it > 0 }
+        val access = authManager.getAccessToken(
+            acct,
+            forceRefresh = force,
+            bridgeUrl = bridgeUrl,
+            proxyPort = activeProxyPort
+        )
         val (pass, quota) = try {
-            guardian.fetchPass(access.token)
+            guardian.fetchPass(access.token, bridgeUrl = bridgeUrl, proxyPort = activeProxyPort)
         } catch (e: GuardianException) {
             if (e.statusCode == 401 && !force) {
                 acct.sessionToken?.let { authManager.forgetCachedToken(it) }
-                val freshAccess = authManager.getAccessToken(acct, forceRefresh = true)
-                guardian.fetchPass(freshAccess.token)
+                val freshAccess = authManager.getAccessToken(
+                    acct,
+                    forceRefresh = true,
+                    bridgeUrl = bridgeUrl,
+                    proxyPort = activeProxyPort
+                )
+                guardian.fetchPass(freshAccess.token, bridgeUrl = bridgeUrl, proxyPort = activeProxyPort)
             } else {
                 throw e
             }
@@ -139,6 +159,7 @@ class VeilVpnEngine(
             BridgeWebSocketTunnel.parseBridgeUrl(bridgeUrl)
                 ?: throw IllegalArgumentException("Invalid Cloudflare Bridge URL")
         } else null
+        activeBridgeUrl = normBridge
 
         _status.update {
             it.copy(
@@ -150,17 +171,18 @@ class VeilVpnEngine(
 
         try {
             // 1. Obtain Guardian pass & quota.
-            obtainFreshPass(force = false)
+            obtainFreshPass(force = false, bridgeUrl = normBridge)
 
             // 2. Refresh server list if needed & choose target server.
-            val locs = runCatching { guardian.fetchLocations() }.getOrDefault(_locations.value)
+            val locs = runCatching { guardian.fetchLocations(bridgeUrl = normBridge) }
+                .getOrDefault(_locations.value)
             _locations.value = locs
             val (chosenLoc, chosenServer) = pickLocation(locationCode, locs, normBridge)
 
             // 3. Start local SOCKS5/HTTP proxy.
             val proxy = VeilSocksProxyServer(
                 server = chosenServer,
-                passProvider = { obtainFreshPass(force = false) },
+                passProvider = { obtainFreshPass(force = false, bridgeUrl = normBridge) },
                 onPassRefused = { tok -> guardian.markPassRefused(tok) },
                 isDomainBlocked = { host -> blockTrackers && blocklistManager.isBlocked(host) },
                 onQueryLogged = onDnsQueryLogged,

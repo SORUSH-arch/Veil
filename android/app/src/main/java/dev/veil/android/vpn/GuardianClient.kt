@@ -22,6 +22,7 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SNIHostName
@@ -90,60 +91,115 @@ class GuardianClient(
     fun shouldRotate(pass: ProxyPass, nowMs: Long = System.currentTimeMillis()): Boolean =
         pass.token == refusedPass || pass.shouldRotate(nowMs)
 
-    fun fetchPass(accessToken: String): Pair<ProxyPass, QuotaUsage?> {
+    private fun clientFor(proxyPort: Int?): OkHttpClient {
+        if (proxyPort == null || proxyPort <= 0) return client
+        return client.newBuilder()
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+            .build()
+    }
+
+    fun fetchPass(
+        accessToken: String,
+        bridgeUrl: String? = null,
+        proxyPort: Int? = null
+    ): Pair<ProxyPass, QuotaUsage?> {
+        val endpoint = "${baseUrl.trimEnd('/')}/api/v1/fpn/token"
         val req = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}/api/v1/fpn/token")
+            .url(endpoint)
             .header("Authorization", "Bearer $accessToken")
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .get()
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            val usage = parseUsageHeaders(resp.headers)
-            if (!resp.isSuccessful) {
-                throw GuardianException(
-                    statusMessage(resp.code),
-                    statusCode = resp.code,
-                    regionBlocked = (resp.code == 451)
-                )
+        var statusCode: Int? = null
+        var rawBody = ""
+        var usage: QuotaUsage? = null
+        var lastError: Throwable? = null
+
+        try {
+            clientFor(proxyPort).newCall(req).execute().use { resp ->
+                statusCode = resp.code
+                usage = parseUsageHeaders(resp.headers)
+                rawBody = resp.body?.string().orEmpty()
             }
-            val raw = resp.body?.string().orEmpty()
-            val obj = Json.parseToJsonElement(raw).jsonObject
-            val token = obj["token"]?.jsonPrimitive?.content?.trim()
-                ?: throw GuardianException("Guardian response missing proxy pass token")
-            val (nbfSec, expSec) = parseJwtTimes(token)
-            val nowMs = System.currentTimeMillis()
-            val lifetimeMs = ((expSec - nbfSec).coerceAtLeast(60L)) * 1000L
-            return ProxyPass(token, nowMs, nowMs + lifetimeMs) to usage
+        } catch (t: Throwable) {
+            lastError = t
         }
+
+        if ((statusCode == null || statusCode == 406 || statusCode == 451) && !bridgeUrl.isNullOrBlank()) {
+            val brRes = runCatching {
+                BridgeWebSocketTunnel.executeHttpsOverBridge(
+                    bridgeUrl = bridgeUrl,
+                    method = "GET",
+                    url = endpoint,
+                    headers = mapOf(
+                        "Authorization" to "Bearer $accessToken",
+                        "Accept" to "application/json"
+                    )
+                )
+            }.getOrNull()
+            if (brRes != null) {
+                statusCode = brRes.statusCode
+                usage = parseUsageHeaderMap(brRes.headers) ?: usage
+                rawBody = String(brRes.body, Charsets.UTF_8)
+            }
+        }
+
+        val code = statusCode ?: throw GuardianException(
+            "Guardian unreachable: ${lastError?.message ?: "network error"}"
+        )
+        if (code !in 200..299) {
+            throw GuardianException(
+                statusMessage(code),
+                statusCode = code,
+                regionBlocked = (code == 451)
+            )
+        }
+        val obj = Json.parseToJsonElement(rawBody).jsonObject
+        val token = obj["token"]?.jsonPrimitive?.content?.trim()
+            ?: throw GuardianException("Guardian response missing proxy pass token")
+        val (nbfSec, expSec) = parseJwtTimes(token)
+        val nowMs = System.currentTimeMillis()
+        val lifetimeMs = ((expSec - nbfSec).coerceAtLeast(60L)) * 1000L
+        return ProxyPass(token, nowMs, nowMs + lifetimeMs) to usage
     }
 
-    fun fetchLocations(): List<VpnLocation> {
+    fun fetchLocations(bridgeUrl: String? = null, proxyPort: Int? = null): List<VpnLocation> {
         val live = runCatching {
             val req = Request.Builder()
                 .url(serverListUrl)
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            clientFor(proxyPort).newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val raw = resp.body?.string().orEmpty()
-                val parsed = parseServerListJson(raw)
-                if (parsed.isNotEmpty()) {
-                    cacheFile?.let { f ->
-                        runCatching {
-                            f.parentFile?.mkdirs()
-                            f.writeText(raw, Charsets.UTF_8)
-                        }
-                    }
-                    parsed
-                } else {
-                    null
-                }
+                resp.body?.string().orEmpty().takeIf { it.isNotBlank() }
             }
-        }.getOrNull()
-        if (!live.isNullOrEmpty()) return live
+        }.getOrNull() ?: if (!bridgeUrl.isNullOrBlank()) {
+            runCatching {
+                val br = BridgeWebSocketTunnel.executeHttpsOverBridge(
+                    bridgeUrl = bridgeUrl,
+                    method = "GET",
+                    url = serverListUrl,
+                    headers = mapOf("Accept" to "application/json")
+                )
+                if (br.statusCode in 200..299) String(br.body, Charsets.UTF_8) else null
+            }.getOrNull()
+        } else null
+
+        if (!live.isNullOrBlank()) {
+            val parsed = parseServerListJson(live)
+            if (parsed.isNotEmpty()) {
+                cacheFile?.let { f ->
+                    runCatching {
+                        f.parentFile?.mkdirs()
+                        f.writeText(live, Charsets.UTF_8)
+                    }
+                }
+                return parsed
+            }
+        }
 
         val cached = cacheFile?.takeIf { it.isFile }?.let { f ->
             runCatching { parseServerListJson(f.readText(Charsets.UTF_8)) }.getOrNull()
@@ -210,6 +266,14 @@ class GuardianClient(
         }
 
         fun parseUsageHeaders(headers: Headers): QuotaUsage? {
+            val rem = (headers["x-quota-remaining"] ?: headers["x-bandwidth-remaining"])?.trim()?.toLongOrNull()
+            val lim = (headers["x-quota-limit"] ?: headers["x-bandwidth-limit"])?.trim()?.toLongOrNull()
+            if (rem == null || lim == null || lim <= 0L) return null
+            val reset = (headers["x-quota-reset"] ?: headers["x-bandwidth-reset"]).orEmpty().trim()
+            return QuotaUsage(remainingBytes = rem.coerceIn(0L, lim), limitBytes = lim, resetIso = reset)
+        }
+
+        fun parseUsageHeaderMap(headers: Map<String, String>): QuotaUsage? {
             val rem = (headers["x-quota-remaining"] ?: headers["x-bandwidth-remaining"])?.trim()?.toLongOrNull()
             val lim = (headers["x-quota-limit"] ?: headers["x-bandwidth-limit"])?.trim()?.toLongOrNull()
             if (rem == null || lim == null || lim <= 0L) return null

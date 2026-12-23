@@ -27,6 +27,10 @@
 }
 # Preserve JNI entrypoints for MIT hev-socks5-tunnel native library and VPN serializers.
 -keep class hev.htproxy.** { *; }
+-keepattributes JavascriptInterface
+-keepclassmembers class dev.veil.android.vpn.WebViewFxaExchanger** {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keep,includedescriptorclasses class dev.veil.android.vpn.**$$serializer { *; }
 -keepclassmembers class dev.veil.android.vpn.** {
     *** Companion;
