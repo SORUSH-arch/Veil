@@ -45,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,6 +87,16 @@ fun VpnScreen(
     var tokenDraft by remember { mutableStateOf("") }
     var bridgeExpanded by remember { mutableStateOf(state.config.vpnBridgeUrl.isNotBlank()) }
     var bridgeDraft by remember(state.config.vpnBridgeUrl) { mutableStateOf(state.config.vpnBridgeUrl) }
+
+    LaunchedEffect(vpn.error) {
+        if (
+            vpn.error.contains("406") ||
+            vpn.error.contains("451") ||
+            vpn.error.contains("Bridge", ignoreCase = true)
+        ) {
+            bridgeExpanded = true
+        }
+    }
 
     if (showSignInDialog) {
         MozillaSignInDialog(
@@ -390,6 +401,11 @@ fun VpnScreen(
                     )
                 }
                 if (bridgeExpanded) {
+                    Text(
+                        text = "Blocked or HTTP 406/451 on mobile data? 1) Tap Copy Worker  2) Deploy free at dash.cloudflare.com → Workers  3) Paste https://<worker>.workers.dev/<key> and tap Save.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     OutlinedTextField(
                         value = bridgeDraft,
                         onValueChange = { bridgeDraft = it },

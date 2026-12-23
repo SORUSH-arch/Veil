@@ -79,7 +79,9 @@ class WebViewFxaExchanger(private val appContext: Context) {
                         cacheMode = WebSettings.LOAD_NO_CACHE
                         allowFileAccess = false
                         allowContentAccess = false
-                        // Keep native Android WebView Chromium User-Agent so JA4 TLS matches UA 100%.
+                        // Avoid Android WebView's default "Mozilla/5.0 ... wv ... Chrome/..." UA,
+                        // which Fastly Varnish rejects with HTTP 406 on /v1/oauth/token everywhere.
+                        userAgentString = "Veil/2.2.0"
                     }
                     wv.addJavascriptInterface(
                         object {

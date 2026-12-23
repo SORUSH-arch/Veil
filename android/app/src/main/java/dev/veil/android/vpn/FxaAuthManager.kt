@@ -7,11 +7,13 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.ConnectionSpec
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.TlsVersion
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -134,6 +136,21 @@ class FxaAuthManager(
             .build()
     }
 
+    private fun buildTls12Client(): OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionSpecs(
+            listOf(
+                ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                    .tlsVersions(TlsVersion.TLS_1_2)
+                    .build()
+            )
+        )
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .dns(FastlyFallbackDns())
+        .build()
+
     private fun exchangeSessionToken(
         sessionToken: String,
         bridgeUrl: String? = null,
@@ -180,6 +197,31 @@ class FxaAuthManager(
             } catch (t: Throwable) {
                 lastThrowable = t
                 trace.add("${if (viaProxy) "tunnel" else "direct"}=err")
+            }
+
+            // 1b. Secondary TLSv1.2 + Veil/2.2.0 UA retry if Conscrypt TLS 1.3 hit HTTP 406.
+            if (finalCode == 406 && !viaProxy && url.startsWith("https://", ignoreCase = true)) {
+                val tls12Req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", hawk)
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "Veil/2.2.0")
+                    .header("Accept-Encoding", "identity")
+                    .header("Connection", "close")
+                    .post(bodyBytes.toRequestBody("application/json".toMediaType()))
+                    .build()
+                try {
+                    buildTls12Client().newCall(tls12Req).execute().use { resp ->
+                        trace.add("tls12=${resp.code}")
+                        if (resp.code != 406) {
+                            finalCode = resp.code
+                            finalBody = resp.body?.string().orEmpty()
+                            finalVia = resp.header("via").orEmpty()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    trace.add("tls12=err")
+                }
             }
 
             // 2. Genuine Chromium WebView fallback if Conscrypt OkHttp hit HTTP 406 or network error.
